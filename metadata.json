@@ -1,0 +1,8 @@
+{
+  "name": "Remix MuseAuth Kotlin Client",
+  "description": "A production-grade Android client implementing full Muse.ai authentication with OkHttp, persistent cookies, and Jetpack Compose.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

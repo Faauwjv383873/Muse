@@ -1,0 +1,94 @@
+name: Build Compressed Release APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build & Shrink Single APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Prepare persistent release signing keystore and monotonic versionCode
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          MONOTONIC_VC=$(( ( $(date -u +%s) - 1700000000 ) / 10 ))
+          echo "MONOTONIC_VERSION_CODE=$MONOTONIC_VC" >> "$GITHUB_ENV"
+
+          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+            echo "$SECRET_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            mkdir -p .github/keystore
+            KEYSTORE_FILE="$GITHUB_WORKSPACE/.github/keystore/upload-keystore.jks"
+            if [ ! -f "$KEYSTORE_FILE" ]; then
+              keytool -genkeypair -noprompt -v \
+                -keystore "$KEYSTORE_FILE" \
+                -alias upload \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "MuseAuthRelease2026!" \
+                -keypass "MuseAuthRelease2026!" \
+                -dname "CN=Muse Auth, OU=Mobile, O=MuseAuth, L=US, S=CA, C=US"
+            fi
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=MuseAuthRelease2026!" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=MuseAuthRelease2026!" >> "$GITHUB_ENV"
+          fi
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.MuseAuthUnitTest" --no-daemon
+
+      - name: Build minified & shrunk single release APK
+        env:
+          VERSION_CODE: ${{ env.MONOTONIC_VERSION_CODE }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Inspect APK size and prepare single artifact
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          ls -lh "$APK_PATH"
+          SIZE_BYTES=$(stat -c%s "$APK_PATH")
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_BYTES/1048576}")
+          {
+            echo "### Muse Auth APK Build"
+            echo "- **Version**: \`1.0.${{ github.run_number }}\` (versionCode \`${{ env.MONOTONIC_VERSION_CODE }}\`)"
+            echo "- **Artifact**: \`MuseAuth-v1.0.${{ github.run_number }}.apk\`"
+            echo "- **Compressed Size**: **${SIZE_MB} MB** (${SIZE_BYTES} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp "$APK_PATH" "$RUNNER_TEMP/MuseAuth-release.apk"
+
+      - name: Upload single compressed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-auth-apk
+          path: ${{ runner.temp }}/MuseAuth-release.apk
+          retention-days: 30

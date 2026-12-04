@@ -1,0 +1,103 @@
+<resources>
+    <string name="app_name">Muse Auth</string>
+    <string name="brand_title">MUSE.AI</string>
+    <string name="brand_subtitle">Production Auth &amp; OIDC Session Inspector</string>
+
+    <!-- Stepper & Navigation -->
+    <string name="step_init">Init CSRF</string>
+    <string name="step_email">Email</string>
+    <string name="step_otp">Verify OTP</string>
+    <string name="step_account">Account</string>
+    <string name="step_oidc">Meta OIDC</string>
+    <string name="step_dashboard">Session</string>
+
+    <string name="nav_session">Session</string>
+    <string name="nav_inspector">API Inspector</string>
+    <string name="cd_open_inspector">Open Live API Inspector</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_clear_logs">Clear HTTP logs</string>
+    <string name="cd_copy_value">Copy value</string>
+    <string name="cd_refresh_session">Re-run post-login calls</string>
+    <string name="cd_sign_out">Sign out and clear cookies</string>
+
+    <!-- Email Screen -->
+    <string name="email_screen_heading">Sign in or Sign up</string>
+    <string name="email_screen_description">Connect directly to muse.ai production endpoints. Initialization loads muse.ai and runs POST /api/auth/native/restart to capture hatch_native_auth_csrf before OTP dispatch. Existing emails sign in; new emails continue to account sign-up.</string>
+    <string name="email_label">Email address</string>
+    <string name="email_placeholder">you@example.com</string>
+    <string name="region_label">Region</string>
+    <string name="btn_send_otp">Continue with Email</string>
+    <string name="btn_reinit_csrf">Re-initialize Session</string>
+    <string name="status_csrf_ready">CSRF Ready</string>
+    <string name="status_csrf_missing">No CSRF Token</string>
+    <string name="status_csrf_pending">Initializing Session…</string>
+    <string name="status_csrf_error">Init Failed</string>
+
+    <!-- OTP Screen -->
+    <string name="otp_screen_heading">Enter 6-digit code</string>
+    <string name="otp_screen_description">We sent a verification code via /api/auth/native/send-otp to %1$s</string>
+    <string name="otp_label">6-digit OTP code</string>
+    <string name="remember_device_label">Remember this device</string>
+    <string name="btn_verify_otp">Confirm &amp; Continue</string>
+    <string name="btn_resend_otp">Resend OTP</string>
+    <string name="btn_change_email">Change Email</string>
+
+    <!-- Account Selection Screen -->
+    <string name="account_select_heading">Choose an account</string>
+    <string name="account_select_description">We found an existing Meta account linked to %1$s. Select the profile to continue into Muse via /api/auth/native/select-account.</string>
+    <string name="account_select_transparency_note">Continuing adds Muse to this Meta Account so your profile and login settings stay connected.</string>
+    <string name="btn_continue_as_account">Continue as %1$s</string>
+    <string name="account_select_loading">Selecting account…</string>
+
+    <!-- Register Completion Screen -->
+    <string name="register_screen_heading">Complete your Meta Account</string>
+    <string name="register_screen_description">This email is not registered yet (flow=register). Enter your name and date of birth (YYYY-MM-DD) to create your account via /api/auth/native/register-completion.</string>
+    <string name="first_name_label">First name</string>
+    <string name="last_name_label">Last name</string>
+    <string name="dob_label">Date of birth (YYYY-MM-DD)</string>
+    <string name="btn_complete_signup">Create Account &amp; Bootstrap</string>
+
+    <!-- Dashboard Screen -->
+    <string name="dashboard_title">Active Session</string>
+    <string name="account_id_label">FRL Account ID</string>
+    <string name="waterfall_id_label">Waterfall ID</string>
+    <string name="csrf_token_label">Active CSRF Token</string>
+    <string name="post_login_checks_title">Post-Login Pipeline</string>
+    <string name="cookies_title">Persistent CookieJar</string>
+    <string name="no_cookies_empty">No cookies captured yet. Initialize session or send OTP to inspect domain cookies.</string>
+
+    <!-- Inspector -->
+    <string name="inspector_title">Live HTTP Inspector</string>
+    <string name="inspector_empty">No network traffic captured yet. Requests and raw JSON payloads from OkHttp will appear here in real time.</string>
+    <string name="inspector_all">All</string>
+    <string name="inspector_errors">Errors</string>
+    <string name="inspector_request_headers">Request Headers</string>
+    <string name="inspector_request_body">Request Body</string>
+    <string name="inspector_response_headers">Response Headers</string>
+    <string name="inspector_response_body">Response Body</string>
+    <string name="inspector_error_label">Network / HTTP Error</string>
+    <string name="copied_feedback">Copied to clipboard</string>
+    <string name="btn_copy_all_logs">Copy All</string>
+    <string name="btn_copy_errors_only">Copy Errors</string>
+    <string name="btn_copy_full_entry">Copy Full</string>
+    <string name="cd_copy_all_logs">Copy all HTTP diagnostic logs</string>
+
+    <!-- Muse Workspace -->
+    <string name="drawer_section_tabs">TABS</string>
+    <string name="drawer_section_spaces">SPACES</string>
+    <string name="drawer_section_channels">CHANNELS</string>
+    <string name="drawer_section_side_chats">SIDE CHATS</string>
+    <string name="drawer_search_placeholder">Search</string>
+    <string name="tab_main_chat">Main chat</string>
+    <string name="tab_feed">Feed</string>
+    <string name="tab_ideas">Ideas</string>
+    <string name="tab_goals">Goals</string>
+    <string name="tab_library">Library</string>
+    <string name="tab_tasks_activity">Tasks &amp; Activity</string>
+    <string name="tab_settings">Settings</string>
+    <string name="tab_session_inspector">Session &amp; Cookies</string>
+    <string name="chat_composer_placeholder">Message</string>
+    <string name="cd_new_chat">New chat</string>
+    <string name="cd_refresh_chats">Refresh chats</string>
+    <string name="cd_send_message">Send message</string>
+</resources>

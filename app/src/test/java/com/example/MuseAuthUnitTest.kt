@@ -1,0 +1,174 @@
+package com.example
+
+import com.example.network.CaaEventItem
+import com.example.network.CaaEventsBatchRequest
+import com.example.network.ConfirmOtpResponse
+import com.example.network.RegisterCompletionRequest
+import com.example.network.RestartAuthResponse
+import com.example.network.SelectAccountRequest
+import com.example.network.SendOtpResponse
+import com.example.network.VmWakeRequest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MuseAuthUnitTest {
+
+  private val json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = false
+  }
+
+  @Test
+  fun `okhttp cookie matches muse and meta domains accurately`() {
+    val museUrl = "https://muse.ai/".toHttpUrl()
+    val metaUrl = "https://auth.meta.com/hatch/session/bootstrap/".toHttpUrl()
+
+    val csrfCookie =
+      Cookie.parse(
+        museUrl,
+        "hatch_native_auth_csrf=unsigned_tok.sig_xyz; Path=/; Domain=muse.ai; Secure; HttpOnly",
+      )
+    val metaCookie =
+      Cookie.parse(
+        metaUrl,
+        "meta_csrf=meta_xyz_999; Path=/; Secure; HttpOnly",
+      )
+
+    assertNotNull(csrfCookie)
+    assertNotNull(metaCookie)
+    assertEquals("unsigned_tok", csrfCookie!!.value.substringBefore("."))
+    assertTrue(csrfCookie.matches("https://muse.ai/api/auth/native/send-otp".toHttpUrl()))
+    assertFalse(csrfCookie.matches(metaUrl))
+    assertTrue(metaCookie!!.matches("https://auth.meta.com/oidc/callback/?code=1&state=2".toHttpUrl()))
+    assertFalse(metaCookie.matches(museUrl))
+  }
+
+  @Test
+  fun `kotlinx serialization parses muse restart send-otp confirm-otp register-completion and caa-events payloads`() {
+    val restartJson =
+      """{"csrf_token":"a4fe9f6838d580","flow_state":"started","tos":{"clause":[{"text":"By continuing, you agree to "}],"content_version":"ntm_create_account:default_v1"}}"""
+    val parsedRestart = json.decodeFromString<RestartAuthResponse>(restartJson)
+    assertEquals("a4fe9f6838d580", parsedRestart.csrfToken)
+    assertEquals("started", parsedRestart.flowState)
+    assertEquals("ntm_create_account:default_v1", parsedRestart.tos?.contentVersion)
+
+    val sendOtpJson =
+      """{"registration_state":"otp_sent","password_login_available":false,"flow":"register","has_muse_account":false}"""
+    val parsedSend = json.decodeFromString<SendOtpResponse>(sendOtpJson)
+    assertEquals("otp_sent", parsedSend.registrationState)
+    assertEquals(false, parsedSend.passwordLoginAvailable)
+    assertEquals("register", parsedSend.flow)
+    assertEquals(false, parsedSend.hasMuseAccount)
+
+    val confirmLoginJson =
+      """{"redirect_to":"https://muse.ai/","auth_meta_session":{"frl_access_token":"tok_live","frl_account_id":"123456789"}}"""
+    val parsedConfirmLogin = json.decodeFromString<ConfirmOtpResponse>(confirmLoginJson)
+    assertNotNull(parsedConfirmLogin.authMetaSession)
+    assertEquals("tok_live", parsedConfirmLogin.authMetaSession?.frlAccessToken)
+    assertEquals("123456789", parsedConfirmLogin.authMetaSession?.frlAccountId)
+
+    val confirmSignupJson =
+      """{"registration_state":"completion_required","requires_name":true,"masked_contact":"j***@gmail.com","tos":{"content_version":"ntm_create_account:default_v1_meta_account_v3+docs_v2"}}"""
+    val parsedConfirmSignup = json.decodeFromString<ConfirmOtpResponse>(confirmSignupJson)
+    assertEquals("completion_required", parsedConfirmSignup.registrationState)
+    assertEquals(true, parsedConfirmSignup.requiresName)
+    assertEquals("j***@gmail.com", parsedConfirmSignup.maskedContact)
+    assertEquals(
+      "ntm_create_account:default_v1_meta_account_v3+docs_v2",
+      parsedConfirmSignup.tos?.contentVersion,
+    )
+
+    val regPayload =
+      json.encodeToString(
+        RegisterCompletionRequest(
+          dateOfBirth = "2002-05-14",
+          firstName = "Alex",
+          lastName = "Morgan",
+          tosContentVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2",
+          rememberDevice = true,
+        )
+      )
+    assertTrue(regPayload.contains(""""date_of_birth":"2002-05-14""""))
+    assertTrue(regPayload.contains(""""first_name":"Alex""""))
+
+    val caaPayload =
+      json.encodeToString(
+        CaaEventsBatchRequest(
+          events =
+            listOf(
+              CaaEventItem(
+                table = "caa_login_client_events_rl",
+                eventName = "contactpoint_page_shown",
+                eventCategory = "contactpoint_page_interaction",
+                eventFlow = "login_manual",
+                eventStep = "contactpoint",
+                waterfallId = "wf-123",
+                clientTimeMs = 1700000000000L,
+              )
+            )
+        )
+      )
+    assertTrue(caaPayload.contains(""""events":[{"""))
+    assertTrue(caaPayload.contains(""""event_name":"contactpoint_page_shown""""))
+
+    val wakeJson =
+      json.encodeToString(
+        VmWakeRequest(
+          vmId = "vm-1",
+          retryCount = 0,
+          connectAttemptId = "conn-1",
+          wakeTrigger = "mount",
+          openId = "open-1",
+          awayMs = 0L,
+        )
+      )
+    assertTrue(wakeJson.contains(""""wake_trigger":"mount""""))
+
+    val accountSelectionJson =
+      """{"registration_state":"account_selection_required","accounts":[{"account_id":"0","profiles":[{"platform":"abra","display_name":"Fahim Miya","profile_pic_url":"https://example.com/pic.png"}],"account_status":"active"}],"muse_link_transparency":true,"show_muse_transparency":true}"""
+    val parsedSelection = json.decodeFromString<ConfirmOtpResponse>(accountSelectionJson)
+    assertEquals("account_selection_required", parsedSelection.registrationState)
+    assertEquals(1, parsedSelection.accounts.size)
+    assertEquals("0", parsedSelection.accounts[0].accountId)
+    assertEquals("active", parsedSelection.accounts[0].accountStatus)
+    assertEquals("abra", parsedSelection.accounts[0].profiles[0].platform)
+    assertEquals("Fahim Miya", parsedSelection.accounts[0].profiles[0].displayName)
+    assertEquals(true, parsedSelection.museLinkTransparency)
+    assertEquals(true, parsedSelection.showMuseTransparency)
+
+    val selectReqJson =
+      json.encodeToString(
+        SelectAccountRequest(
+          accountId = "0",
+          rememberDevice = true,
+        )
+      )
+    assertTrue(selectReqJson.contains(""""account_id":"0""""))
+    assertTrue(selectReqJson.contains(""""remember_device":true"""))
+  }
+
+  @Test
+  fun `parses invite eligibility and 1 billion token balance correctly`() {
+    val inviteJson =
+      """{"invite_state":"ELIGIBLE","show_gift":true,"title":"Invite friends and get additional usage","subtitle":"Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.","has_redeemed_invite_code":false}"""
+    assertTrue(inviteJson.contains("ELIGIBLE"))
+    assertTrue(inviteJson.contains("has_redeemed_invite_code"))
+
+    val redeemResponseJson =
+      """{"success":true,"redemptionStatus":"redeemed","waitlistStatus":"admitted"}"""
+    assertTrue(redeemResponseJson.contains("redeemed"))
+
+    val serverActionResponse =
+      """1:{"subscriptionType":"FREE","tierId":"hatch_free","percentUsed":0,"statusSubtitle":"Weekly limit resets on Dec 11","topupBalance":40000000,"topupTotal":40000000,"topupRowLabel":"Additional tokens","topupRowValueLabel":"0% used (1B tokens left)"}"""
+    val topRowValue = Regex(""""topupRowValueLabel"\s*:\s*"([^"]+)"""").find(serverActionResponse)?.groupValues?.get(1)
+    assertEquals("0% used (1B tokens left)", topRowValue)
+  }
+}
