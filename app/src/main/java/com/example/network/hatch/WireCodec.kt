@@ -153,14 +153,19 @@ object WireCodec {
     return NoiseChunk(chunkId, chunkIndex, totalChunks, payload)
   }
 
-  fun decodeServiceResponsePayload(data: ByteArray): ByteArray {
+  fun decodeServiceResponsePayload(data: ByteArray): ByteArray =
+    decodeServiceResponsePayloadOrNull(data)
+      ?: throw IllegalArgumentException("ServiceResponse missing payload field")
+
+  fun decodeServiceResponsePayloadOrNull(data: ByteArray): ByteArray? {
+    if (data.isEmpty()) return null
     var payload: ByteArray? = null
     forEachField(data) { fieldNum, wireType, rawVal ->
       if (fieldNum == 1 && wireType == 2) {
         payload = rawVal as ByteArray
       }
     }
-    return payload ?: throw IllegalArgumentException("ServiceResponse missing payload field")
+    return payload
   }
 
   fun decodeServiceFrame(data: ByteArray): DecodedServiceFrame {
@@ -237,8 +242,9 @@ object WireCodec {
     private val pending = HashMap<Long, PendingEntry>()
 
     fun feed(rawFrame: ByteArray): ByteArray? {
+      if (rawFrame.isEmpty()) return null
       val chunk = decodeNoiseChunk(rawFrame)
-      if (chunk.totalChunks == 1 && chunk.chunkIndex == 0) {
+      if (chunk.totalChunks <= 1 && chunk.chunkIndex == 0) {
         return chunk.payload
       }
       require(chunk.totalChunks in 1..MAX_NOISE_CHUNKS) { "Invalid totalChunks: ${chunk.totalChunks}" }

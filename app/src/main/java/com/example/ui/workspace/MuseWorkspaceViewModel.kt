@@ -98,6 +98,30 @@ class MuseWorkspaceViewModel(
   private var voiceKeepAliveJob: Job? = null
   private var voiceTranscriptPollJob: Job? = null
 
+  init {
+    viewModelScope.launch {
+      repo.gateway.isConnectedFlow.collect { connected ->
+        _uiState.update { state ->
+          when {
+            connected && state.vmPhase != VmConnectionPhase.CONNECTED ->
+              state.copy(
+                vmPhase = VmConnectionPhase.CONNECTED,
+                vmStatusMessage =
+                  state.overview.vmId.takeIf { it.isNotBlank() }?.let { "VM $it online" } ?: "VM online",
+                workspaceError = null,
+              )
+            !connected && state.vmPhase == VmConnectionPhase.CONNECTED ->
+              state.copy(
+                vmPhase = VmConnectionPhase.DISCONNECTED,
+                vmStatusMessage = "VM disconnected — tap Reconnect or send a message",
+              )
+            else -> state
+          }
+        }
+      }
+    }
+  }
+
   fun getCookiesSnapshot(): List<StoredCookie> = repo.getCookiesSnapshot()
 
   @Volatile
@@ -118,12 +142,12 @@ class MuseWorkspaceViewModel(
     connectJob =
       viewModelScope.launch {
         if (forceReconnect) {
-          repo.disconnect()
+          repo.disconnect(clearBootstrapCache = true)
         }
         _uiState.update {
           it.copy(
             vmPhase = VmConnectionPhase.CONNECTING,
-            vmStatusMessage = "Discovering VM & Noise XX handshake…",
+            vmStatusMessage = "Connecting to Muse VM…",
             workspaceError = null,
           )
         }
@@ -134,6 +158,7 @@ class MuseWorkspaceViewModel(
               vmPhase = VmConnectionPhase.CONNECTED,
               vmStatusMessage = "VM $vmId online",
               overview = it.overview.copy(vmId = vmId),
+              workspaceError = null,
             )
           }
           startIncomingChatObserver()
@@ -165,14 +190,14 @@ class MuseWorkspaceViewModel(
   }
 
   private suspend fun refreshInitialWorkspaceData() = coroutineScope {
-    val sessionsJob = async { loadSessionsInternal() }
+    // Load active chat history & session list first so Chat becomes interactive immediately
     val historyJob = async { loadHistoryInternal(_uiState.value.activeSessionId) }
-    val overviewJob = async { loadOverviewInternal() }
-    val spacesJob = async { loadSpacesInternal() }
-    sessionsJob.await()
+    val sessionsJob = async { loadSessionsInternal() }
     historyJob.await()
-    overviewJob.await()
-    spacesJob.await()
+    sessionsJob.await()
+    // Warm account overview & spaces quietly in the background without blocking chat
+    viewModelScope.launch { loadOverviewInternal() }
+    viewModelScope.launch { loadSpacesInternal(showError = false) }
   }
 
   private fun startIncomingChatObserver() {
@@ -370,7 +395,7 @@ class MuseWorkspaceViewModel(
     eventObserverJob?.cancel()
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
-    repo.disconnect()
+    repo.disconnect(clearBootstrapCache = true)
     _uiState.value = MuseWorkspaceUiState()
   }
 
@@ -379,7 +404,7 @@ class MuseWorkspaceViewModel(
     eventObserverJob?.cancel()
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
-    repo.disconnect()
+    repo.disconnect(clearBootstrapCache = false)
   }
 
   fun clearWorkspaceError() {
@@ -547,6 +572,11 @@ class MuseWorkspaceViewModel(
 
     viewModelScope.launch {
       try {
+        if (_uiState.value.vmPhase != VmConnectionPhase.CONNECTED) {
+          _uiState.update { it.copy(agentActivityText = "Reconnecting to Muse VM…") }
+          repo.connectAndRegister()
+          startIncomingChatObserver()
+        }
         val replies =
           repo.sendMessageAndCollectReply(
             text = text,
@@ -560,7 +590,7 @@ class MuseWorkspaceViewModel(
             },
           )
         loadHistoryInternal(activeSid)
-        loadSessionsInternal()
+        runCatching { loadSessionsInternal(showError = false) }
         _uiState.update { state ->
           val existingIds = state.messages.map { it.id }.toHashSet()
           val existingImgs = state.messages.mapNotNull { it.imageUrl }.toHashSet()
@@ -635,7 +665,7 @@ class MuseWorkspaceViewModel(
     viewModelScope.launch { loadHistoryInternal(_uiState.value.activeSessionId) }
   }
 
-  private suspend fun loadSessionsInternal() {
+  private suspend fun loadSessionsInternal(showError: Boolean = true) {
     _uiState.update { it.copy(isLoadingSessions = true) }
     try {
       val list = repo.listSessions()
@@ -644,7 +674,7 @@ class MuseWorkspaceViewModel(
       _uiState.update {
         it.copy(
           isLoadingSessions = false,
-          workspaceError = it.workspaceError ?: "Failed to load chats: ${e.message}",
+          workspaceError = if (showError) (it.workspaceError ?: "Failed to load chats: ${e.message}") else it.workspaceError,
         )
       }
     }
@@ -777,17 +807,20 @@ class MuseWorkspaceViewModel(
   }
 
   fun loadSpaces() {
-    viewModelScope.launch { loadSpacesInternal() }
+    viewModelScope.launch { loadSpacesInternal(showError = true) }
   }
 
-  private suspend fun loadSpacesInternal() {
+  private suspend fun loadSpacesInternal(showError: Boolean = true) {
     _uiState.update { it.copy(isLoadingSpaces = true) }
     try {
       val items = repo.fetchSpaces()
       _uiState.update { it.copy(spaceItems = items, isLoadingSpaces = false) }
     } catch (e: Throwable) {
       _uiState.update {
-        it.copy(isLoadingSpaces = false, workspaceError = it.workspaceError ?: "Failed loading Spaces: ${e.message}")
+        it.copy(
+          isLoadingSpaces = false,
+          workspaceError = if (showError) (it.workspaceError ?: "Failed loading Spaces: ${e.message}") else it.workspaceError,
+        )
       }
     }
   }

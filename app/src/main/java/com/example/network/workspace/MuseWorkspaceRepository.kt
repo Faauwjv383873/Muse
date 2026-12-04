@@ -20,12 +20,16 @@ import java.net.URLEncoder
 import java.util.Collections
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -66,42 +70,57 @@ class MuseWorkspaceRepository(
       json = json,
     )
 
+  private val registerMutex = Mutex()
+
   @Volatile
   private var registeredSession: HatchGatewayClient.ActiveTunnelSession? = null
 
-  suspend fun connectAndRegister(): String {
-    val session = gateway.ensureConnected()
-    val vmId = session.bootstrap.vmId
-    // Hatch VM strictly requires an active chat.subscribe stream on the Noise tunnel
-    // BEFORE /api/nodes/register will be accepted.
-    if (!session.hasActiveSubscription) {
-      gateway.ensureSubscribed()
+  init {
+    gateway.onSessionReconnected = { session ->
+      ensureSessionRegistered(session)
     }
-    if (registeredSession !== session) {
-      val nodeId = authRepository.getOrCreateNodeId()
-      val capBody =
-        """{"client_id":${q(nodeId)},"platform":"android","display_name":"Muse Auth Android","version":"1.0","capabilities":{"data_sources":{},"device_commands":{},"hatch_app_commands":{},"rendering":{"supported_presentations":["image","file","external_link","internal_link_action_card","space_build_completed","browser_task","option"]}}}"""
-      val nodeBody =
-        """{"node_id":${q(nodeId)},"display_name":"Muse Auth Android","platform":"android","commands_v2":{"ping":{"description":"Connection liveness check"}}}"""
-
-      runCatching { gateway.callJson("POST", "/client/register-capabilities", capBody) }
-      val regOutcome = runCatching { gateway.callJson("POST", "/api/nodes/register", nodeBody) }
-      if (regOutcome.isFailure) {
-        val msg = regOutcome.exceptionOrNull()?.message.orEmpty()
-        if (msg.contains("chat.subscribe", ignoreCase = true) || msg.contains("active stream", ignoreCase = true)) {
-          gateway.ensureSubscribed()
-          delay(450L)
-          runCatching { gateway.callJson("POST", "/api/nodes/register", nodeBody) }
-        }
-      }
-      registeredSession = session
-    }
-    return vmId
   }
 
-  fun disconnect() {
+  suspend fun connectAndRegister(): String {
+    val session = gateway.ensureConnected()
+    ensureSessionRegistered(session)
+    return session.bootstrap.vmId
+  }
+
+  private suspend fun ensureSessionRegistered(session: HatchGatewayClient.ActiveTunnelSession) {
+    if (registeredSession === session && session.hasActiveSubscription) return
+    registerMutex.withLock {
+      if (!session.isAlive) return@withLock
+      if (!session.hasActiveSubscription) {
+        gateway.ensureSubscribed()
+      }
+      if (registeredSession !== session) {
+        val nodeId = authRepository.getOrCreateNodeId()
+        val capBody =
+          """{"client_id":${q(nodeId)},"platform":"android","display_name":"Muse Auth Android","version":"1.0","capabilities":{"data_sources":{},"device_commands":{},"hatch_app_commands":{},"rendering":{"supported_presentations":["image","file","external_link","internal_link_action_card","space_build_completed","browser_task","option"]}}}"""
+        val nodeBody =
+          """{"node_id":${q(nodeId)},"display_name":"Muse Auth Android","platform":"android","commands_v2":{"ping":{"description":"Connection liveness check"}}}"""
+
+        runCatching { gateway.callJson("POST", "/client/register-capabilities", capBody, timeoutMs = 15_000L) }
+        val regOutcome = runCatching { gateway.callJson("POST", "/api/nodes/register", nodeBody, timeoutMs = 15_000L) }
+        if (regOutcome.isFailure) {
+          val msg = regOutcome.exceptionOrNull()?.message.orEmpty()
+          if (msg.contains("chat.subscribe", ignoreCase = true) || msg.contains("active stream", ignoreCase = true)) {
+            gateway.ensureSubscribed()
+            delay(250L)
+            runCatching { gateway.callJson("POST", "/api/nodes/register", nodeBody, timeoutMs = 15_000L) }
+          }
+        }
+        if (session.isAlive) {
+          registeredSession = session
+        }
+      }
+    }
+  }
+
+  fun disconnect(clearBootstrapCache: Boolean = false) {
     registeredSession = null
-    gateway.close()
+    gateway.close(clearBootstrapCache = clearBootstrapCache)
   }
 
   fun getCookiesSnapshot(): List<StoredCookie> = authRepository.cookieJar.getAllCookiesSnapshot()
@@ -352,7 +371,9 @@ class MuseWorkspaceRepository(
       }
 
     val liveCollected = Collections.synchronizedList(mutableListOf<ChatMessageItem>())
-    var gotStreamDone = false
+    val gotStreamDone = AtomicBoolean(false)
+    val lastActivityMs = AtomicLong(sendStartMs)
+    val lastDeltaMs = AtomicLong(0L)
     val streamed = StringBuilder()
 
     // Collect live Noise WebSocket chat events concurrently with sending /chat/stream so we never miss fast frames
@@ -374,8 +395,9 @@ class MuseWorkspaceRepository(
             val evSeq = ev["seq"]?.jsonPrimitive?.longOrNull ?: 0L
             val evTs = ev["ts_ms"]?.jsonPrimitive?.longOrNull ?: sendStartMs
             if (evSeq > 0L && evSeq <= baselineSeq) return@collect
-            if (evSeq == 0L && evTs < sendStartMs - 2_000L) return@collect
+            if (evSeq == 0L && evTs < sendStartMs - 5_000L) return@collect
 
+            lastActivityMs.set(System.currentTimeMillis())
             when (evName) {
               "agent.status" -> {
                 val actText = payload?.strAny("activity_text", "status_text", "text")
@@ -383,13 +405,14 @@ class MuseWorkspaceRepository(
                   onStatusText(MuseJsonParsers.stripIsolates(actText))
                 }
               }
-              "delta.text_append" -> {
+              "delta.text_append", "delta.text" -> {
                 val chunk =
                   payload?.get("text")?.jsonPrimitive?.contentOrNull
                     ?: payload?.get("delta")?.jsonPrimitive?.contentOrNull
                     ?: ""
                 if (chunk.isNotEmpty()) {
                   streamed.append(chunk)
+                  lastDeltaMs.set(System.currentTimeMillis())
                   onDeltaText(MuseJsonParsers.stripIsolates(streamed.toString()))
                 }
               }
@@ -402,11 +425,11 @@ class MuseWorkspaceRepository(
                   }
                 }
                 if (evName == "message.assistant") {
-                  gotStreamDone = true
+                  gotStreamDone.set(true)
                 }
               }
-              "delta.message_done" -> {
-                gotStreamDone = true
+              "delta.message_done", "message.done", "run.done", "turn.done", "stream.done" -> {
+                gotStreamDone.set(true)
               }
             }
           }
@@ -415,54 +438,84 @@ class MuseWorkspaceRepository(
       try {
         val sendRes = gateway.callJson("POST", "/chat/stream", streamPayload, timeoutMs = 45_000L)
         val sentMessageId =
-          (sendRes as? JsonObject)?.get("message_id")?.jsonPrimitive?.contentOrNull
+          (sendRes as? JsonObject)?.strAny("message_id", "user_message_id")
+        lastActivityMs.set(System.currentTimeMillis())
 
-        // Wait up to 45s for the live stream completion (or exit early once message_done + brief media grace passes)
-        withTimeoutOrNull(45_000L) {
-          val streamWaitDeadline = System.currentTimeMillis() + 45_000L
-          var postDoneDeadline = Long.MAX_VALUE
-          while (System.currentTimeMillis() < streamWaitDeadline) {
-            if (gotStreamDone) {
-              if (postDoneDeadline == Long.MAX_VALUE) {
-                postDoneDeadline = System.currentTimeMillis() + 1_200L
-              }
-              if (System.currentTimeMillis() >= postDoneDeadline) break
-            }
-            delay(200L)
-          }
-        }
-        collectorJob.cancel()
-
-        // Authoritative poll of /chat/history after `baselineSeq` (catches side-chat replies & persisted widgets/images)
-        val deadlineMs = System.currentTimeMillis() + 120_000L
-        var seenSeq = baselineSeq
         val collectedReplies = mutableListOf<ChatMessageItem>()
         val seenIds = HashSet<String>()
-        var quietDeadline = Long.MAX_VALUE
+        var seenSeq = baselineSeq
 
-        while (System.currentTimeMillis() < deadlineMs) {
-          val (latestSeq, msgs) = fetchHistory(sessionId = sessionId, limit = 30)
-          val newAssistantMsgs =
+        fun collectNewFromHistory(msgs: List<ChatMessageItem>, latestSeq: Long): Boolean {
+          val fresh =
             msgs.filter { msg ->
               !msg.isUser &&
                 msg.seq > seenSeq &&
-                (msg.replyToMessageId.isNullOrBlank() || msg.imageUrl != null || msg.quickReplies.isNotEmpty()) &&
                 (sentMessageId == null || msg.id != sentMessageId) &&
                 seenIds.add(msg.id)
             }
-          if (newAssistantMsgs.isNotEmpty()) {
-            collectedReplies.addAll(newAssistantMsgs)
-            seenSeq = maxOf(seenSeq, latestSeq)
-            quietDeadline = System.currentTimeMillis() + 1_200L
-          } else if (collectedReplies.isNotEmpty() && System.currentTimeMillis() >= quietDeadline) {
-            break
-          } else if (gotStreamDone && collectedReplies.isNotEmpty()) {
-            break
-          } else if (gotStreamDone && liveCollected.isNotEmpty() && System.currentTimeMillis() - sendStartMs > 3_500L) {
+          if (fresh.isNotEmpty()) {
+            collectedReplies.addAll(fresh)
+            seenSeq = maxOf(seenSeq, latestSeq, fresh.maxOf { it.seq })
+            lastActivityMs.set(System.currentTimeMillis())
+            val firstText = fresh.firstOrNull { it.text.isNotBlank() }?.text
+            if (!firstText.isNullOrBlank() && streamed.isEmpty()) {
+              onDeltaText(firstText)
+            }
+            return true
+          }
+          return false
+        }
+
+        // Hybrid loop: react immediately to live stream done OR periodic /chat/history fallback (so dropped WS frames never hang)
+        val hardDeadlineMs = sendStartMs + 90_000L
+        var lastPollMs = sendStartMs
+        var postDonePollDone = false
+        var firstReplyAtMs = 0L
+
+        while (System.currentTimeMillis() < hardDeadlineMs) {
+          val now = System.currentTimeMillis()
+
+          if (gotStreamDone.get()) {
+            if (!postDonePollDone) {
+              // Brief grace for trailing presentation/history persistence
+              delay(450L)
+              val res = runCatching { fetchHistory(sessionId = sessionId, limit = 30) }.getOrNull()
+              if (res != null) collectNewFromHistory(res.second, res.first)
+              postDonePollDone = true
+              break
+            }
+          }
+
+          if (firstReplyAtMs > 0L && now - firstReplyAtMs >= 1_200L) {
+            // One final check in case an image/companion event persisted right after text
+            val res = runCatching { fetchHistory(sessionId = sessionId, limit = 30) }.getOrNull()
+            if (res != null) collectNewFromHistory(res.second, res.first)
             break
           }
-          delay(800L)
+
+          val shouldPollHistory =
+            now - lastPollMs >= 1_800L &&
+              (now - lastDeltaMs.get() >= 900L || now - lastPollMs >= 4_500L)
+          if (shouldPollHistory) {
+            lastPollMs = now
+            val res = runCatching { fetchHistory(sessionId = sessionId, limit = 30) }.getOrNull()
+            if (res != null && collectNewFromHistory(res.second, res.first)) {
+              if (firstReplyAtMs == 0L) firstReplyAtMs = System.currentTimeMillis()
+            } else if (liveCollected.isNotEmpty() && now - lastActivityMs.get() >= 2_500L) {
+              break
+            }
+          }
+
+          if (now - lastActivityMs.get() >= 45_000L) {
+            val res = runCatching { fetchHistory(sessionId = sessionId, limit = 30) }.getOrNull()
+            if (res != null) collectNewFromHistory(res.second, res.first)
+            break
+          }
+
+          delay(150L)
         }
+
+        collectorJob.cancel()
 
         // Merge any live Noise WebSocket presentation/image messages not yet present in history
         val existingImgUrls = collectedReplies.mapNotNull { it.imageUrl }.toHashSet()
@@ -901,7 +954,11 @@ class MuseWorkspaceRepository(
         scheme.equals("data", ignoreCase = true) -> DataUriFetcher(data.toString(), options)
         scheme.equals("noise-vm", ignoreCase = true) -> NoiseVmMediaFetcher(data, options)
         host.equals("muse.ai", ignoreCase = true) &&
-          (path.contains("/api/session/fileserver-read") || path.contains("/api/image-proxy")) ->
+          (
+            path.contains("fileserver-read", ignoreCase = true) ||
+              path.contains("image-proxy", ignoreCase = true) ||
+              path.contains("/api/hatch/files", ignoreCase = true)
+          ) ->
           MuseHttpOrNoiseFetcher(data, options)
         else -> null
       }
@@ -913,17 +970,7 @@ class MuseWorkspaceRepository(
     private val options: Options,
   ) : Fetcher {
     override suspend fun fetch(): FetchResult {
-      val commaIdx = dataUri.indexOf(',')
-      if (commaIdx <= 0) throw IOException("Malformed data URI")
-      val meta = dataUri.substring(5, commaIdx)
-      val mimeType = meta.substringBefore(';').ifBlank { "image/png" }
-      val payload = dataUri.substring(commaIdx + 1)
-      val bytes =
-        if (meta.contains(";base64", ignoreCase = true)) {
-          Base64.decode(payload, Base64.DEFAULT)
-        } else {
-          payload.toByteArray(Charsets.UTF_8)
-        }
+      val (mimeType, bytes) = decodeDataUriBytes(dataUri)
       val buffer = Buffer().write(bytes)
       return SourceResult(
         source = ImageSource(source = buffer, context = options.context),
@@ -938,30 +985,50 @@ class MuseWorkspaceRepository(
     private val options: Options,
   ) : Fetcher {
     override suspend fun fetch(): FetchResult {
-      val vmPath = uri.getQueryParameter("path") ?: uri.path.orEmpty()
+      val vmPath = (uri.getQueryParameter("path") ?: uri.path.orEmpty()).trim()
+      if (vmPath.isBlank()) throw IOException("Empty noise-vm media path")
       val encPath = URLEncoder.encode(vmPath, "UTF-8")
       val rpcPath = "/api/session/fileserver-read?path=$encPath"
+      val altRpcPath = "/session/fileserver-read?path=$encPath"
 
-      val rpcResult =
-        runCatching { gateway.callBytes("GET", rpcPath, timeoutMs = 25_000L) }
-          .recoverCatching {
-            gateway.callBytes("POST", "/api/session/fileserver-read", """{"path":${q(vmPath)}}""", timeoutMs = 25_000L)
+      val attempts: List<suspend () -> Pair<List<com.example.network.hatch.WireCodec.WireHeader>, ByteArray>> =
+        listOf(
+          { gateway.callBytes("GET", rpcPath, timeoutMs = 25_000L) },
+          { gateway.callBytes("POST", "/api/session/fileserver-read", """{"path":${q(vmPath)}}""", timeoutMs = 25_000L) },
+          { gateway.callBytes("GET", altRpcPath, timeoutMs = 25_000L) },
+          {
+            val vmId = gateway.currentVmId
+            val httpUrl =
+              if (!vmId.isNullOrBlank()) {
+                "https://muse.ai$rpcPath&vm_id=${URLEncoder.encode(vmId, "UTF-8")}"
+              } else {
+                "https://muse.ai$rpcPath"
+              }
+            fetchBytesViaHttp(httpUrl)
+          },
+        )
+
+      var lastError: Throwable? = null
+      for (attempt in attempts) {
+        val outcome =
+          runCatching {
+            val (headers, rawBytes) = attempt()
+            val headerCt =
+              headers.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
+            unwrapImagePayload(rawBytes, headerCt, guessMimeFromPath(vmPath))
           }
-
-      val (headers, bytes) =
-        rpcResult.getOrElse {
-          fetchBytesViaHttp("https://muse.ai$rpcPath")
+        if (outcome.isSuccess) {
+          val (mime, imgBytes) = outcome.getOrThrow()
+          val buffer = Buffer().write(imgBytes)
+          return SourceResult(
+            source = ImageSource(source = buffer, context = options.context),
+            mimeType = mime,
+            dataSource = DataSource.NETWORK,
+          )
         }
-
-      val ct =
-        headers.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
-          ?: guessMimeFromPath(vmPath)
-      val buffer = Buffer().write(bytes)
-      return SourceResult(
-        source = ImageSource(source = buffer, context = options.context),
-        mimeType = ct,
-        dataSource = DataSource.NETWORK,
-      )
+        lastError = outcome.exceptionOrNull()
+      }
+      throw (lastError ?: IOException("Unable to load Noise VM media: $vmPath"))
     }
   }
 
@@ -971,27 +1038,45 @@ class MuseWorkspaceRepository(
   ) : Fetcher {
     override suspend fun fetch(): FetchResult {
       val urlStr = uri.toString()
-      val httpTry = runCatching { fetchBytesViaHttp(urlStr) }
-      val (headers, bytes) =
-        httpTry.getOrElse {
-          val pathWithQuery =
-            buildString {
-              append(uri.encodedPath ?: "/")
-              if (!uri.encodedQuery.isNullOrBlank()) {
-                append('?').append(uri.encodedQuery)
-              }
-            }
-          gateway.callBytes("GET", pathWithQuery, timeoutMs = 25_000L)
+      val pathParam = uri.getQueryParameter("path")?.trim()
+      val pathWithQuery =
+        buildString {
+          append(uri.encodedPath ?: "/")
+          if (!uri.encodedQuery.isNullOrBlank()) {
+            append('?').append(uri.encodedQuery)
+          }
         }
-      val ct =
-        headers.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
-          ?: guessMimeFromPath(uri.toString())
-      val buffer = Buffer().write(bytes)
-      return SourceResult(
-        source = ImageSource(source = buffer, context = options.context),
-        mimeType = ct,
-        dataSource = DataSource.NETWORK,
-      )
+
+      val attempts = mutableListOf<suspend () -> Pair<List<com.example.network.hatch.WireCodec.WireHeader>, ByteArray>>()
+      attempts.add { fetchBytesViaHttp(urlStr) }
+      if (!pathParam.isNullOrBlank()) {
+        val enc = URLEncoder.encode(pathParam, "UTF-8")
+        attempts.add { gateway.callBytes("GET", "/api/session/fileserver-read?path=$enc", timeoutMs = 25_000L) }
+        attempts.add { gateway.callBytes("POST", "/api/session/fileserver-read", """{"path":${q(pathParam)}}""", timeoutMs = 25_000L) }
+      }
+      attempts.add { gateway.callBytes("GET", pathWithQuery, timeoutMs = 25_000L) }
+
+      var lastError: Throwable? = null
+      for (attempt in attempts) {
+        val outcome =
+          runCatching {
+            val (headers, rawBytes) = attempt()
+            val headerCt =
+              headers.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
+            unwrapImagePayload(rawBytes, headerCt, guessMimeFromPath(pathParam ?: urlStr))
+          }
+        if (outcome.isSuccess) {
+          val (mime, imgBytes) = outcome.getOrThrow()
+          val buffer = Buffer().write(imgBytes)
+          return SourceResult(
+            source = ImageSource(source = buffer, context = options.context),
+            mimeType = mime,
+            dataSource = DataSource.NETWORK,
+          )
+        }
+        lastError = outcome.exceptionOrNull()
+      }
+      throw (lastError ?: IOException("Unable to load Muse media"))
     }
   }
 
@@ -1008,7 +1093,7 @@ class MuseWorkspaceRepository(
         val bytes = resp.body?.bytes() ?: throw IOException("Empty image body")
         val ct = resp.header("content-type").orEmpty()
         if (ct.contains("text/html", ignoreCase = true) || bytes.isEmpty()) {
-          throw IOException("Unexpected non-image response")
+          throw IOException("Unexpected HTML/empty image response")
         }
         val headers =
           listOfNotNull(
@@ -1017,6 +1102,132 @@ class MuseWorkspaceRepository(
         headers to bytes
       }
     }
+
+  private suspend fun unwrapImagePayload(
+    rawBytes: ByteArray,
+    contentTypeHeader: String?,
+    fallbackMime: String,
+  ): Pair<String, ByteArray> {
+    if (rawBytes.isEmpty()) throw IOException("Empty image payload")
+
+    val detectedMime = sniffImageMime(rawBytes)
+    if (detectedMime != null) {
+      return detectedMime to rawBytes
+    }
+
+    val ct = contentTypeHeader.orEmpty()
+    if (ct.startsWith("image/", ignoreCase = true) && !ct.contains("json", ignoreCase = true)) {
+      return ct to rawBytes
+    }
+
+    // Check if the daemon/fileserver wrapped the image inside JSON or a data URI
+    val text = rawBytes.toString(Charsets.UTF_8).trim()
+    if (text.startsWith("data:image/", ignoreCase = true)) {
+      return decodeDataUriBytes(text)
+    }
+
+    if (text.startsWith("{")) {
+      val root =
+        runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+          ?: throw IOException("Malformed JSON media response")
+      if (root.bool("ok") == false || root.strAny("error") != null) {
+        throw IOException(root.strAny("error", "message") ?: "Media JSON error")
+      }
+      val inner = (root["result"] as? JsonObject) ?: (root["data"] as? JsonObject) ?: root
+      val dataUriVal = inner.strAny("data_url", "dataUrl")
+      if (!dataUriVal.isNullOrBlank() && dataUriVal.startsWith("data:", ignoreCase = true)) {
+        return decodeDataUriBytes(dataUriVal)
+      }
+      val b64 = inner.strAny("b64_json", "base64", "image_base64", "content", "bytes", "data")
+      if (!b64.isNullOrBlank()) {
+        if (b64.startsWith("data:", ignoreCase = true)) {
+          return decodeDataUriBytes(b64)
+        }
+        val decoded = decodeFlexibleBase64(b64)
+        val mime = inner.strAny("mime_type", "mimeType", "content_type") ?: sniffImageMime(decoded) ?: fallbackMime
+        return mime to decoded
+      }
+      val redirectUrl = inner.strAny("url", "signed_url", "signedUrl", "image_url", "imageUrl")
+      if (!redirectUrl.isNullOrBlank()) {
+        val (_, fetched) = fetchBytesViaHttp(redirectUrl)
+        return unwrapImagePayload(fetched, null, fallbackMime)
+      }
+    }
+
+    throw IOException("Unrecognized image payload (${ct.ifBlank { "no content-type" }}, ${rawBytes.size} bytes)")
+  }
+
+  private fun decodeDataUriBytes(dataUri: String): Pair<String, ByteArray> {
+    val commaIdx = dataUri.indexOf(',')
+    if (commaIdx <= 0) throw IOException("Malformed data URI")
+    val meta = dataUri.substring(5, commaIdx)
+    val mimeType = meta.substringBefore(';').ifBlank { "image/png" }
+    val payload = dataUri.substring(commaIdx + 1).trim()
+    val bytes =
+      if (meta.contains(";base64", ignoreCase = true)) {
+        decodeFlexibleBase64(payload)
+      } else {
+        payload.toByteArray(Charsets.UTF_8)
+      }
+    if (bytes.isEmpty()) throw IOException("Empty decoded data URI")
+    return mimeType to bytes
+  }
+
+  private fun decodeFlexibleBase64(raw: String): ByteArray {
+    val cleaned = raw.filterNot { it.isWhitespace() }
+    val flags =
+      if (cleaned.contains('-') || cleaned.contains('_')) {
+        Base64.URL_SAFE or Base64.NO_WRAP
+      } else {
+        Base64.DEFAULT
+      }
+    return runCatching { Base64.decode(cleaned, flags) }
+      .getOrElse {
+        Base64.decode(
+          cleaned,
+          if (flags == Base64.DEFAULT) (Base64.URL_SAFE or Base64.NO_WRAP) else Base64.DEFAULT,
+        )
+      }
+  }
+
+  private fun sniffImageMime(bytes: ByteArray): String? {
+    if (bytes.size >= 8 &&
+      bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte()
+    ) {
+      return "image/png"
+    }
+    if (bytes.size >= 3 &&
+      bytes[0] == 0xFF.toByte() &&
+      bytes[1] == 0xD8.toByte() &&
+      bytes[2] == 0xFF.toByte()
+    ) {
+      return "image/jpeg"
+    }
+    if (bytes.size >= 12 &&
+      bytes[0] == 'R'.code.toByte() &&
+      bytes[1] == 'I'.code.toByte() &&
+      bytes[2] == 'F'.code.toByte() &&
+      bytes[3] == 'F'.code.toByte() &&
+      bytes[8] == 'W'.code.toByte() &&
+      bytes[9] == 'E'.code.toByte() &&
+      bytes[10] == 'B'.code.toByte() &&
+      bytes[11] == 'P'.code.toByte()
+    ) {
+      return "image/webp"
+    }
+    if (bytes.size >= 6 &&
+      bytes[0] == 'G'.code.toByte() &&
+      bytes[1] == 'I'.code.toByte() &&
+      bytes[2] == 'F'.code.toByte() &&
+      bytes[3] == '8'.code.toByte()
+    ) {
+      return "image/gif"
+    }
+    return null
+  }
 
   private fun guessMimeFromPath(path: String): String =
     when {

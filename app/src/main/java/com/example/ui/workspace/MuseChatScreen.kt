@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -131,6 +134,7 @@ fun MuseChatScreen(
   val listState = rememberLazyListState()
   var fullScreenImageUrl by rememberSaveable { mutableStateOf<String?>(null) }
   var fullScreenImageTitle by rememberSaveable { mutableStateOf("") }
+  var fullScreenRetryNonce by remember(fullScreenImageUrl) { mutableIntStateOf(0) }
 
   LaunchedEffect(uiState.messages.size, uiState.streamingReplyText, uiState.isSendingMessage) {
     val totalCount = uiState.messages.size + (if (uiState.isSendingMessage) 1 else 0)
@@ -159,6 +163,7 @@ fun MuseChatScreen(
             model =
               ImageRequest.Builder(context)
                 .data(fullScreenImageUrl)
+                .setParameter("retry", fullScreenRetryNonce)
                 .crossfade(true)
                 .build(),
             imageLoader = imageLoader,
@@ -178,15 +183,22 @@ fun MuseChatScreen(
               }
             },
             error = {
-              Box(
+              Column(
                 modifier = Modifier.fillMaxWidth().height(160.dp),
-                contentAlignment = Alignment.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
               ) {
                 Text(
                   text = "Unable to load image",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.error,
                 )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { fullScreenRetryNonce++ }) {
+                  Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text("Retry")
+                }
               }
             },
           )
@@ -380,7 +392,7 @@ fun MuseChatScreen(
         val canSend =
           hasText &&
             !uiState.isSendingMessage &&
-            uiState.vmPhase == VmConnectionPhase.CONNECTED
+            uiState.vmPhase != VmConnectionPhase.GEO_GATED
         val canToggleVoice =
           !hasText &&
             !uiState.isSendingMessage &&
@@ -515,6 +527,7 @@ private fun ChatMessageRow(
         ) {
           // Render generated image if present
           if (msg.imageUrl != null) {
+            var retryNonce by remember(msg.id, msg.imageUrl) { mutableIntStateOf(0) }
             Surface(
               shape = RoundedCornerShape(14.dp),
               color = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -530,6 +543,7 @@ private fun ChatMessageRow(
                   model =
                     ImageRequest.Builder(context)
                       .data(msg.imageUrl)
+                      .setParameter("retry", retryNonce)
                       .crossfade(true)
                       .build(),
                   imageLoader = imageLoader,
@@ -559,10 +573,18 @@ private fun ChatMessageRow(
                           tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                          text = "Tap to open preview",
+                          text = "Could not load image",
                           style = MaterialTheme.typography.labelSmall,
                           color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        TextButton(
+                          onClick = { retryNonce++ },
+                          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                          Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                          Spacer(Modifier.width(4.dp))
+                          Text("Retry", style = MaterialTheme.typography.labelSmall)
+                        }
                       }
                     }
                   },
@@ -730,6 +752,7 @@ private fun StreamingAssistantRow(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VmStatusBanner(
   uiState: MuseWorkspaceUiState,
@@ -779,14 +802,17 @@ private fun VmStatusBanner(
           modifier = Modifier.weight(1f),
         )
       }
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         if (uiState.vmPhase == VmConnectionPhase.GEO_GATED) {
           Button(
             onClick = onOpenRedeemDialog,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             modifier = Modifier.testTag("banner_redeem_invite_button"),
           ) {
-            Text("Redeem Invite Code", style = MaterialTheme.typography.labelMedium)
+            Text("Redeem Invite Code", style = MaterialTheme.typography.labelMedium, maxLines = 1)
           }
         }
         if (uiState.vmPhase != VmConnectionPhase.CONNECTING && uiState.vmPhase != VmConnectionPhase.WAKING) {
@@ -796,14 +822,14 @@ private fun VmStatusBanner(
           ) {
             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Reconnect VM", style = MaterialTheme.typography.labelMedium)
+            Text("Reconnect VM", style = MaterialTheme.typography.labelMedium, maxLines = 1)
           }
         }
         OutlinedButton(
           onClick = onOpenInspector,
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         ) {
-          Text("API Inspector", style = MaterialTheme.typography.labelMedium)
+          Text("API Inspector", style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
         OutlinedButton(
           onClick = {
@@ -825,11 +851,11 @@ private fun VmStatusBanner(
         ) {
           Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
           Spacer(Modifier.width(4.dp))
-          Text("Copy Log", style = MaterialTheme.typography.labelMedium)
+          Text("Copy Log", style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
         if (!uiState.workspaceError.isNullOrBlank()) {
           TextButton(onClick = onDismissError) {
-            Text("Dismiss", style = MaterialTheme.typography.labelMedium)
+            Text("Dismiss", style = MaterialTheme.typography.labelMedium, maxLines = 1)
           }
         }
       }

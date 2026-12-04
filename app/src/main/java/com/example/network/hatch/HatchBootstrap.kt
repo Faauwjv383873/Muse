@@ -6,6 +6,9 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -56,11 +59,51 @@ class HatchBootstrap(
   private val json: Json = authRepository.jsonCodec
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-  suspend fun bootstrap(wakeFirst: Boolean = true): HatchVmBootstrap =
-    withContext(Dispatchers.IO) {
-      val accessToken = fetchAccessTokenOrThrowIfWaitlisted()
+  @Volatile
+  private var cachedVmMeta: CachedVmMeta? = null
 
-      // 1. Try GET /api/session first (cleanest official route)
+  @Volatile
+  private var hasSentSetupProbe: Boolean = false
+
+  private data class CachedVmMeta(
+    val vmId: String,
+    val gatewayUrl: String,
+    val locale: String,
+    val cachedAtMs: Long,
+  )
+
+  fun clearCache() {
+    cachedVmMeta = null
+    hasSentSetupProbe = false
+  }
+
+  suspend fun bootstrap(wakeFirst: Boolean = true, bypassCache: Boolean = false): HatchVmBootstrap =
+    withContext(Dispatchers.IO) {
+      val cached = cachedVmMeta?.takeIf { !bypassCache && System.currentTimeMillis() - it.cachedAtMs < 5 * 60_000L }
+      if (cached != null) {
+        val tokenResult = runCatching { fetchHatchToken(cached.gatewayUrl, cached.vmId, null) }.getOrNull()
+        val quickAuthToken = tokenResult?.first
+        if (!quickAuthToken.isNullOrBlank()) {
+          val quickNotary = tokenResult.second ?: fetchNotaryToken(cached.vmId, null)
+          return@withContext HatchVmBootstrap(
+            vmId = cached.vmId,
+            gatewayUrl = cached.gatewayUrl,
+            authToken = quickAuthToken,
+            notaryToken = quickNotary,
+            accessToken = null,
+            locale = cached.locale,
+          )
+        }
+      }
+
+      // Parallelize auth/check and /api/session?vm_state=live so cold start is 2x faster
+      val (accessToken, sessionObj) =
+        coroutineScope {
+          val tokenDef = async { fetchAccessTokenOrThrowIfWaitlisted(runSaveAccount = authRepository.getViewerId().isNullOrBlank()) }
+          val sessDef = async { getSessionJson() }
+          tokenDef.await() to sessDef.await()
+        }
+
       var vmId: String? = null
       var gatewayUrl: String? = null
       var initialAuthToken: String? = null
@@ -68,13 +111,11 @@ class HatchBootstrap(
       var locale = Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
       var sessionUnavailableReason: String? = null
 
-      val sessionObj = getSessionJson()
       val sessionStatus = sessionObj?.str("status")
       if (sessionObj != null) {
         vmId = sessionObj.str("vm_id") ?: sessionObj.str("vmName")
         gatewayUrl = sessionObj.str("endpoint_url") ?: sessionObj.str("gateway_url") ?: sessionObj.str("gatewayUrl")
-        val status = sessionStatus
-        if (vmId.isNullOrBlank() || status == "none" || status == "unavailable") {
+        if (vmId.isNullOrBlank() || sessionStatus == "none" || sessionStatus == "unavailable") {
           val leaseObj = leaseStandardVm(accessToken)
           if (leaseObj != null) {
             vmId = leaseObj.str("vmName") ?: leaseObj.str("vm_id")
@@ -95,7 +136,7 @@ class HatchBootstrap(
         }
       }
 
-      // 2. Fallback: scrape hydrated bootstrap fields from GET https://muse.ai/
+      // Only scrape heavy home HTML if /api/session and lease-vm did not provide VM identity
       if (vmId.isNullOrBlank() || gatewayUrl.isNullOrBlank()) {
         val htmlBootstrap = scrapeHomeHtml()
         if (htmlBootstrap != null) {
@@ -115,15 +156,6 @@ class HatchBootstrap(
         }
       }
 
-      // 3. Fallback: lease VM via POST /api/hatch/lease-vm if account still has no assigned VM
-      if (vmId.isNullOrBlank()) {
-        val leaseObj = leaseStandardVm(accessToken)
-        if (leaseObj != null) {
-          vmId = leaseObj.str("vmName") ?: leaseObj.str("vm_id")
-          gatewayUrl = leaseObj.str("endpoint_url") ?: leaseObj.str("gatewayUrl") ?: leaseObj.str("gateway_url")
-        }
-      }
-
       val resolvedVmId = vmId?.takeIf { it.isNotBlank() }
         ?: deriveVmIdFromGateway(gatewayUrl)
         ?: throw HatchBootstrapException(
@@ -138,6 +170,14 @@ class HatchBootstrap(
       val resolvedGatewayUrl = gatewayUrl?.takeIf { it.isNotBlank() }
         ?: "wss://$resolvedVmId.metaaivm.com/"
 
+      cachedVmMeta =
+        CachedVmMeta(
+          vmId = resolvedVmId,
+          gatewayUrl = resolvedGatewayUrl,
+          locale = locale,
+          cachedAtMs = System.currentTimeMillis(),
+        )
+
       val alreadyLive =
         sessionStatus.equals("live", ignoreCase = true) ||
           sessionStatus.equals("ready", ignoreCase = true) ||
@@ -146,7 +186,7 @@ class HatchBootstrap(
         wakeVm(resolvedVmId, accessToken, retryCount = 0, wakeTrigger = "mount")
       }
 
-      // 4. Refresh fresh Hatch admission token via POST /api/hatch/token
+      // Refresh fresh Hatch admission token via POST /api/hatch/token
       val tokenPair = fetchHatchToken(resolvedGatewayUrl, resolvedVmId, accessToken)
       val finalAuthToken = tokenPair.first ?: initialAuthToken
         ?: throw HatchBootstrapException("Hatch admission token missing from /api/hatch/token response.")
@@ -194,43 +234,49 @@ class HatchBootstrap(
       }.getOrDefault(false)
     }
 
-  suspend fun runInitialSetupProbe() = withContext(Dispatchers.IO) {
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/?activation_view=setup").get().build()
-      client.newCall(req).execute().close()
-    }
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/api/consent/status").get().build()
-      client.newCall(req).execute().close()
-    }
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/stateful-sharing")
-        .post("""{"enabled":false}""".toRequestBody(jsonMediaType))
-        .header("Content-Type", "application/json")
-        .build()
-      client.newCall(req).execute().close()
-    }
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/trpc/links.getLinkShimInfo").get().build()
-      client.newCall(req).execute().close()
-    }
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/feature-invites/mine").get().build()
-      client.newCall(req).execute().close()
-    }
-    runCatching {
-      val req = Request.Builder().url("$BASE_MUSE_URL/api/client-ip").get().build()
-      client.newCall(req).execute().close()
+  suspend fun runInitialSetupProbeIfNeeded() = withContext(Dispatchers.IO) {
+    if (hasSentSetupProbe) return@withContext
+    hasSentSetupProbe = true
+    coroutineScope {
+      launch {
+        runCatching {
+          val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/stateful-sharing")
+            .post("""{"enabled":false}""".toRequestBody(jsonMediaType))
+            .header("Content-Type", "application/json")
+            .build()
+          client.newCall(req).execute().close()
+        }
+      }
+      launch {
+        runCatching {
+          val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/trpc/links.getLinkShimInfo").get().build()
+          client.newCall(req).execute().close()
+        }
+      }
+      launch {
+        runCatching {
+          val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/feature-invites/mine").get().build()
+          client.newCall(req).execute().close()
+        }
+      }
+      launch {
+        runCatching {
+          val req = Request.Builder().url("$BASE_MUSE_URL/api/client-ip").get().build()
+          client.newCall(req).execute().close()
+        }
+      }
     }
   }
 
-  private fun fetchAccessTokenOrThrowIfWaitlisted(): String? {
-    runCatching {
-      val saveReq = Request.Builder()
-        .url("$BASE_MUSE_URL/api/auth/save-account")
-        .post(ByteArray(0).toRequestBody(null, 0, 0))
-        .build()
-      client.newCall(saveReq).execute().close()
+  private fun fetchAccessTokenOrThrowIfWaitlisted(runSaveAccount: Boolean = true): String? {
+    if (runSaveAccount) {
+      runCatching {
+        val saveReq = Request.Builder()
+          .url("$BASE_MUSE_URL/api/auth/save-account")
+          .post(ByteArray(0).toRequestBody(null, 0, 0))
+          .build()
+        client.newCall(saveReq).execute().close()
+      }
     }
 
     val req =

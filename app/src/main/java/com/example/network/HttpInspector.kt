@@ -53,7 +53,7 @@ class HttpInspectorStore {
     synchronized(this) {
       val seq = nextSequence++
       val entry = entryBuilder(seq)
-      _entries.update { current -> listOf(entry) + current }
+      _entries.update { current -> (listOf(entry) + current).take(200) }
     }
   }
 
@@ -116,7 +116,9 @@ class LiveApiInspectorInterceptor(
         InspectorHeader(response.headers.name(i), response.headers.value(i))
       }
 
-    val rawBodyText = extractResponseBody(response)
+    val isWebSocketUpgrade =
+      response.code == 101 || request.header("Upgrade").equals("websocket", ignoreCase = true)
+    val rawBodyText = if (isWebSocketUpgrade) null else extractResponseBody(response)
     val formattedResponseBody = formatBodyIfJson(rawBodyText)
 
     store.record { seq ->

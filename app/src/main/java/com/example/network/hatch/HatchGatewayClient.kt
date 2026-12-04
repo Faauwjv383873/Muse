@@ -5,6 +5,7 @@ import com.example.network.HttpInspectorStore
 import com.example.network.InspectorHeader
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.GeneralSecurityException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -18,8 +19,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -59,9 +63,16 @@ class HatchGatewayClient(
   private val connectMutex = Mutex()
   private val sendMutex = Mutex()
   private val subscribeMutex = Mutex()
+  private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val _chatEvents = MutableSharedFlow<JsonObject>(extraBufferCapacity = 128)
   val chatEvents: SharedFlow<JsonObject> = _chatEvents.asSharedFlow()
+
+  private val _isConnectedFlow = MutableStateFlow(false)
+  val isConnectedFlow: StateFlow<Boolean> = _isConnectedFlow.asStateFlow()
+
+  @Volatile
+  var onSessionReconnected: (suspend (ActiveTunnelSession) -> Unit)? = null
 
   @Volatile
   private var activeSession: ActiveTunnelSession? = null
@@ -77,15 +88,40 @@ class HatchGatewayClient(
     if (!forceReconnect && existing != null && existing.isAlive) {
       return existing
     }
-    return connectMutex.withLock {
-      val doubleCheck = activeSession
-      if (!forceReconnect && doubleCheck != null && doubleCheck.isAlive) {
-        return@withLock doubleCheck
+    var createdFresh: ActiveTunnelSession? = null
+    val resolved =
+      connectMutex.withLock {
+        val doubleCheck = activeSession
+        if (!forceReconnect && doubleCheck != null && doubleCheck.isAlive) {
+          return@withLock doubleCheck
+        }
+        doubleCheck?.close("reconnecting")
+        activeSession = null
+        _isConnectedFlow.value = false
+        val fresh = openTunnelWithWakeRetry(bypassCache = forceReconnect)
+        activeSession = fresh
+        _isConnectedFlow.value = true
+        createdFresh = fresh
+        fresh
       }
-      doubleCheck?.close("reconnecting")
-      val fresh = openTunnelWithWakeRetry()
-      activeSession = fresh
-      fresh
+    if (createdFresh != null) {
+      // Trigger async setup probe without blocking first RPCs
+      probeScope.launch { bootstrapService.runInitialSetupProbeIfNeeded() }
+      runCatching { onSessionReconnected?.invoke(resolved) }
+    }
+    return resolved
+  }
+
+  private suspend fun invalidateSession(failedSession: ActiveTunnelSession?, reason: String) {
+    if (failedSession == null) return
+    connectMutex.withLock {
+      if (activeSession === failedSession) {
+        failedSession.close(reason)
+        activeSession = null
+        _isConnectedFlow.value = false
+      } else {
+        failedSession.close(reason)
+      }
     }
   }
 
@@ -222,21 +258,25 @@ class HatchGatewayClient(
       withTimeoutOrNull(3_000L) {
         readySignal.await()
       }
-      // Small grace window so the server processes chat.subscribe before node.register arrives
-      delay(200L)
+      // Brief grace window so the server processes chat.subscribe before node.register arrives
+      delay(60L)
     }
   }
 
-  fun close() {
+  fun close(clearBootstrapCache: Boolean = false) {
     activeSession?.close("client_closed")
     activeSession = null
+    _isConnectedFlow.value = false
+    if (clearBootstrapCache) {
+      bootstrapService.clearCache()
+    }
   }
 
-  private suspend fun openTunnelWithWakeRetry(): ActiveTunnelSession {
-    bootstrapService.runInitialSetupProbe()
-    val bootstrap = bootstrapService.bootstrap(wakeFirst = true)
-    val retryDelaysMs = listOf(2_000L, 3_500L, 5_000L)
+  private suspend fun openTunnelWithWakeRetry(bypassCache: Boolean = false): ActiveTunnelSession {
+    var bootstrap = bootstrapService.bootstrap(wakeFirst = true, bypassCache = bypassCache)
+    val retryDelaysMs = listOf(1_500L, 3_000L, 4_500L)
     var lastError: Throwable? = null
+    var refreshedBootstrap = bypassCache
 
     for (attempt in 0..retryDelaysMs.size) {
       try {
@@ -244,6 +284,11 @@ class HatchGatewayClient(
         return openSingleHandshake(bootstrap)
       } catch (e: UpgradeRetryableException) {
         lastError = e
+        if ((e.httpStatus == 401 || e.httpStatus == 403) && !refreshedBootstrap) {
+          refreshedBootstrap = true
+          bootstrap = bootstrapService.bootstrap(wakeFirst = true, bypassCache = true)
+          continue
+        }
         if (attempt < retryDelaysMs.size) {
           bootstrapService.wakeVm(
             bootstrap.vmId,
@@ -303,8 +348,8 @@ class HatchGatewayClient(
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
           val status = response?.code
           val err =
-            if (status in listOf(502, 503, 504)) {
-              UpgradeRetryableException(status ?: 502, "Gateway waking (HTTP $status)")
+            if (status in listOf(401, 403, 502, 503, 504)) {
+              UpgradeRetryableException(status ?: 502, "Gateway waking or auth refresh needed (HTTP $status)")
             } else {
               IOException(
                 "WebSocket error${status?.let { " HTTP $it" } ?: ""}: ${t.message ?: t.javaClass.simpleName}",
@@ -317,6 +362,7 @@ class HatchGatewayClient(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+          sessionHolder?.markDead(IOException("Gateway closing ($code: $reason)"))
           webSocket.close(code, reason)
         }
 
@@ -349,6 +395,12 @@ class HatchGatewayClient(
           reassembler = reassembler,
           streams = streams,
           sendMutex = sendMutex,
+          onDead = { deadSession ->
+            if (activeSession === deadSession) {
+              activeSession = null
+              _isConnectedFlow.value = false
+            }
+          },
         )
       sessionHolder = session
 
@@ -427,23 +479,31 @@ class HatchGatewayClient(
     emptyBody: Boolean,
     expectBinary: Boolean,
   ): Pair<List<WireCodec.WireHeader>, ByteArray> {
-    var retried = false
-    while (true) {
+    var lastError: Throwable? = null
+    for (attempt in 0..2) {
+      var session: ActiveTunnelSession? = null
       try {
-        val session = ensureConnected(forceReconnect = retried)
+        session = ensureConnected(forceReconnect = attempt > 0 && activeSession?.isAlive != true)
         return executeUnaryBytes(session, verb, path, bodyJson, service, timeoutMs, emptyBody, expectBinary)
       } catch (e: HatchGatewayException) {
+        // Retry if stream reset happened right as the underlying tunnel died
+        if (attempt < 2 && session != null && !session.isAlive) {
+          lastError = e
+          invalidateSession(session, "retry_after_stream_reset")
+          continue
+        }
         throw e
       } catch (e: Throwable) {
-        if (!retried) {
-          retried = true
-          activeSession?.close("retry_after_error")
-          activeSession = null
+        lastError = e
+        if (attempt < 2) {
+          invalidateSession(session, "retry_after_error")
+          delay(250L * (attempt + 1))
           continue
         }
         throw HatchGatewayException(-1, e.message ?: e.toString())
       }
     }
+    throw HatchGatewayException(-1, lastError?.message ?: "Noise gateway call failed")
   }
 
   private suspend fun executeUnaryBytes(
@@ -632,6 +692,7 @@ class HatchGatewayClient(
     private val reassembler: WireCodec.NoiseReassembler,
     private val streams: ConcurrentHashMap<Long, Channel<WireCodec.DecodedServiceFrame>>,
     private val sendMutex: Mutex,
+    private val onDead: (ActiveTunnelSession) -> Unit = {},
   ) {
     private val nextStreamId = AtomicLong(1L)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -672,10 +733,13 @@ class HatchGatewayClient(
 
       try {
         sendMutex.withLock {
+          if (!isAlive) throw IOException("Noise gateway tunnel closed while queuing frame")
           for (chunk in chunks) {
             val encrypted = txCipher.encryptWithAd(ByteArray(0), chunk)
             if (!ws.send(encrypted.toByteString())) {
-              throw IOException("Failed sending encrypted Noise frame")
+              val err = IOException("Failed sending encrypted Noise frame")
+              markDead(err)
+              throw err
             }
           }
         }
@@ -692,14 +756,23 @@ class HatchGatewayClient(
     }
 
     fun onEncryptedFrame(ciphertext: ByteArray) {
-      try {
-        val plaintext = rxCipher.decryptWithAd(ByteArray(0), ciphertext)
+      val plaintext =
+        try {
+          rxCipher.decryptWithAd(ByteArray(0), ciphertext)
+        } catch (e: GeneralSecurityException) {
+          markDead(e)
+          return
+        } catch (e: Throwable) {
+          markDead(e)
+          return
+        }
+
+      // Safely ignore empty/keepalive/unknown control frames without tearing down a healthy cipher session
+      runCatching {
         val assembled = reassembler.feed(plaintext) ?: return
-        val serviceFrameBytes = WireCodec.decodeServiceResponsePayload(assembled)
+        val serviceFrameBytes = WireCodec.decodeServiceResponsePayloadOrNull(assembled) ?: return
         val decoded = WireCodec.decodeServiceFrame(serviceFrameBytes)
         streams[decoded.streamId]?.trySend(decoded)
-      } catch (e: Throwable) {
-        markDead(e)
       }
     }
 
@@ -709,6 +782,7 @@ class HatchGatewayClient(
       hasActiveSubscription = false
       subscriptionJob?.cancel()
       scope.cancel()
+      onDead(this)
       val err = cause ?: IOException("Gateway tunnel closed")
       streams.values.forEach { it.close(err) }
       streams.clear()

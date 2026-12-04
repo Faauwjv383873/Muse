@@ -101,6 +101,7 @@ class MuseAuthRepository(context: Context) {
       .addNetworkInterceptor(LiveApiInspectorInterceptor(inspectorStore))
       .followRedirects(true)
       .followSslRedirects(true)
+      .pingInterval(20, TimeUnit.SECONDS)
       .connectTimeout(25, TimeUnit.SECONDS)
       .readTimeout(25, TimeUnit.SECONDS)
       .writeTimeout(25, TimeUnit.SECONDS)

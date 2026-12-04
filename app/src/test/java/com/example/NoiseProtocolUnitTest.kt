@@ -180,4 +180,28 @@ class NoiseProtocolUnitTest {
     val entries = MuseJsonParsers.extractMemoryEntries("""{"entries":[{"text":"Prefers Bengali"},{"text":"Likes birds"}]}""")
     assertEquals(listOf("Prefers Bengali", "Likes birds"), entries)
   }
+
+  @Test
+  fun `wire codec tolerates empty or keepalive frames and proto3 zero totalChunks`() {
+    assertNull(WireCodec.decodeServiceResponsePayloadOrNull(ByteArray(0)))
+    // Frame containing only field 2 varint (no field 1 payload) must return null cleanly
+    assertNull(WireCodec.decodeServiceResponsePayloadOrNull(byteArrayOf(0x10, 0x01)))
+
+    val reassembler = WireCodec.NoiseReassembler()
+    assertNull(reassembler.feed(ByteArray(0)))
+
+    // Encoded chunk where totalChunks omitted (proto3 defaults to 0 on decode, treated as 1 unchunked frame)
+    val zeroTotalFrame =
+      WireCodec.encodeNoiseChunk(
+        WireCodec.NoiseChunk(
+          chunkId = 42L,
+          chunkIndex = 0,
+          totalChunks = 0,
+          payload = "pong".toByteArray(),
+        )
+      )
+    val assembled = reassembler.feed(zeroTotalFrame)
+    assertNotNull(assembled)
+    assertArrayEquals("pong".toByteArray(), assembled)
+  }
 }
