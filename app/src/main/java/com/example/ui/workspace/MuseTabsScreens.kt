@@ -426,19 +426,85 @@ fun TasksTabContent(
 ) {
   Column(modifier = Modifier.fillMaxSize()) {
     TabHeaderRow(
-      title = "Scheduled Tasks & Activity",
-      subtitle = "Live schedules (GET /tasks) & activity (GET /activity)",
+      title = "SOUL, MEMORY & Tasks",
+      subtitle = "Synced from VM over Noise XX (/soul, /memory, /tasks, /activity)",
       isLoading = uiState.isLoadingTasks,
       onRefresh = onRefresh,
     )
-    if (uiState.isLoadingTasks && uiState.taskItems.isEmpty() && uiState.activityItems.isEmpty()) {
-      CenteredLoading("Loading tasks and activity…")
+    if (
+      uiState.isLoadingTasks &&
+        uiState.taskItems.isEmpty() &&
+        uiState.activityItems.isEmpty() &&
+        uiState.soulMemory.soulText.isBlank() &&
+        uiState.soulMemory.memoryEntries.isEmpty()
+    ) {
+      CenteredLoading("Loading SOUL, MEMORY, tasks, and activity…")
     } else {
       LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
+        if (uiState.soulMemory.soulText.isNotBlank()) {
+          item(key = "soul_card") {
+            Surface(
+              shape = MaterialTheme.shapes.large,
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                  text = "SOUL",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                  text = uiState.soulMemory.soulText,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+              }
+            }
+          }
+        }
+
+        if (uiState.soulMemory.memoryEntries.isNotEmpty() || uiState.soulMemory.memoryText.isNotBlank()) {
+          item(key = "memory_card") {
+            Surface(
+              shape = MaterialTheme.shapes.large,
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                  text = "MEMORY (${uiState.soulMemory.memoryEntries.size.takeIf { it > 0 } ?: 1})",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+                if (uiState.soulMemory.memoryEntries.isNotEmpty()) {
+                  uiState.soulMemory.memoryEntries.take(20).forEach { entry ->
+                    Text(
+                      text = "• $entry",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                  }
+                } else {
+                  Text(
+                    text = uiState.soulMemory.memoryText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                }
+              }
+            }
+          }
+        }
+
         item {
           Text(
             text = "Scheduled tasks (${uiState.taskItems.size})",

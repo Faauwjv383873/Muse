@@ -1,9 +1,12 @@
 package com.example.ui.workspace
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import coil.ImageLoader
 import com.example.network.MuseAuthRepository
+import com.example.network.StoredCookie
 import com.example.network.hatch.HatchBootstrapException
 import com.example.network.workspace.ActivityEntryItem
 import com.example.network.workspace.ApprovalItem
@@ -13,12 +16,16 @@ import com.example.network.workspace.FeedUnitItem
 import com.example.network.workspace.GoalItem
 import com.example.network.workspace.IdeaCardItem
 import com.example.network.workspace.MuseAccountOverview
+import com.example.network.workspace.MuseJsonParsers
 import com.example.network.workspace.MuseNavTab
 import com.example.network.workspace.MuseWorkspaceRepository
 import com.example.network.workspace.RedeemCodeResult
 import com.example.network.workspace.ScheduledTaskItem
+import com.example.network.workspace.SoulMemoryOverview
 import com.example.network.workspace.SpaceItem
 import com.example.network.workspace.VmConnectionPhase
+import com.example.network.workspace.VoiceCallPhase
+import com.example.network.workspace.VoiceCallUiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -28,6 +35,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 data class MuseWorkspaceUiState(
   val vmPhase: VmConnectionPhase = VmConnectionPhase.DISCONNECTED,
@@ -58,12 +68,16 @@ data class MuseWorkspaceUiState(
   val taskItems: List<ScheduledTaskItem> = emptyList(),
   val activityItems: List<ActivityEntryItem> = emptyList(),
   val approvalItems: List<ApprovalItem> = emptyList(),
+  val soulMemory: SoulMemoryOverview = SoulMemoryOverview(),
   val isLoadingTasks: Boolean = false,
   val overview: MuseAccountOverview = MuseAccountOverview(),
   val isLoadingOverview: Boolean = false,
+  val isRevealingInviteCode: Boolean = false,
+  val stripePublishableKey: String? = null,
   val isRedeemingCode: Boolean = false,
   val redeemResult: RedeemCodeResult? = null,
   val showRedeemDialog: Boolean = false,
+  val voiceCall: VoiceCallUiState = VoiceCallUiState(),
   val workspaceError: String? = null,
   val snackMessage: String? = null,
 )
@@ -79,6 +93,23 @@ class MuseWorkspaceViewModel(
 
   private var connectJob: Job? = null
   private var searchJob: Job? = null
+  private var eventObserverJob: Job? = null
+  private var voiceKeepAliveJob: Job? = null
+  private var voiceTranscriptPollJob: Job? = null
+
+  fun getCookiesSnapshot(): List<StoredCookie> = repo.getCookiesSnapshot()
+
+  @Volatile
+  private var cachedImageLoader: ImageLoader? = null
+
+  fun getImageLoader(context: Context): ImageLoader {
+    cachedImageLoader?.let { return it }
+    return synchronized(this) {
+      cachedImageLoader ?: repo.createAuthenticatedImageLoader(context).also {
+        cachedImageLoader = it
+      }
+    }
+  }
 
   fun connectWorkspace(forceReconnect: Boolean = false) {
     if (connectJob?.isActive == true && !forceReconnect) return
@@ -104,6 +135,7 @@ class MuseWorkspaceViewModel(
               overview = it.overview.copy(vmId = vmId),
             )
           }
+          startIncomingChatObserver()
           refreshInitialWorkspaceData()
         } catch (e: HatchBootstrapException) {
           _uiState.update {
@@ -141,11 +173,211 @@ class MuseWorkspaceViewModel(
     spacesJob.await()
   }
 
+  private fun startIncomingChatObserver() {
+    if (eventObserverJob?.isActive == true) return
+    eventObserverJob =
+      viewModelScope.launch {
+        repo.gateway.chatEvents.collect { ev ->
+          if (_uiState.value.isSendingMessage) return@collect
+          val evName = ev["event"]?.jsonPrimitive?.contentOrNull
+            ?: ev["event_name"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+          val isCallActive = _uiState.value.voiceCall.phase == VoiceCallPhase.ACTIVE
+          val isWantedEvent =
+            evName == "message.assistant" ||
+              evName == "delta.presentation" ||
+              (isCallActive && evName == "message.user")
+          if (!isWantedEvent) return@collect
+
+          val payload = ev["payload"] as? JsonObject
+          val evSid = ev["session_id"]?.jsonPrimitive?.contentOrNull
+            ?: payload?.get("session_id")?.jsonPrimitive?.contentOrNull
+          val activeSid = _uiState.value.activeSessionId
+          val sessionMatches =
+            if (activeSid.isNullOrBlank()) {
+              evSid.isNullOrBlank() || evSid == "main"
+            } else {
+              evSid == null || evSid == activeSid
+            }
+          if (!sessionMatches) return@collect
+
+          val parsed = MuseJsonParsers.parseSingleChatEvent(ev) ?: return@collect
+          if (parsed.isUser && !isCallActive) return@collect
+
+          _uiState.update { state ->
+            val exists = state.messages.any { m ->
+              m.id == parsed.id || (parsed.imageUrl != null && m.imageUrl == parsed.imageUrl)
+            }
+            if (exists) state
+            else {
+              state.copy(
+                messages = state.messages + parsed,
+                lastHistorySeq = maxOf(state.lastHistorySeq, parsed.seq),
+              )
+            }
+          }
+        }
+      }
+  }
+
+  fun startLiveVoiceCall() {
+    val currentPhase = _uiState.value.voiceCall.phase
+    if (currentPhase == VoiceCallPhase.PREPARING || currentPhase == VoiceCallPhase.ACTIVE) return
+
+    voiceKeepAliveJob?.cancel()
+    voiceTranscriptPollJob?.cancel()
+
+    _uiState.update {
+      it.copy(
+        voiceCall =
+          VoiceCallUiState(
+            phase = VoiceCallPhase.PREPARING,
+            isMicMuted = false,
+            isSpeakerOn = true,
+            webSessionReady = false,
+            statusText = "Waking Muse VM…",
+            errorMessage = null,
+          ),
+      )
+    }
+
+    viewModelScope.launch {
+      try {
+        val prep = repo.prepareVoiceCall(_uiState.value.activeSessionId)
+        _uiState.update {
+          it.copy(
+            vmPhase = VmConnectionPhase.CONNECTED,
+            overview = it.overview.copy(vmId = prep.vmId),
+            voiceCall =
+              it.voiceCall.copy(
+                phase = VoiceCallPhase.ACTIVE,
+                avatarPresentationEnabled = prep.avatarPresentationEnabled,
+                avatarIdleVideoUrl = prep.avatarIdleVideoUrl,
+                targetUrl = prep.targetUrl,
+                statusText = "Connecting live voice…",
+                errorMessage = null,
+              ),
+          )
+        }
+        startVoiceCallLoops(prep.vmId)
+      } catch (e: Throwable) {
+        _uiState.update {
+          it.copy(
+            voiceCall =
+              it.voiceCall.copy(
+                phase = VoiceCallPhase.ERROR,
+                statusText = "Call setup failed",
+                errorMessage = e.message ?: e.toString(),
+              ),
+          )
+        }
+      }
+    }
+  }
+
+  private fun startVoiceCallLoops(vmId: String) {
+    voiceKeepAliveJob?.cancel()
+    voiceKeepAliveJob =
+      viewModelScope.launch {
+        while (_uiState.value.voiceCall.phase == VoiceCallPhase.ACTIVE) {
+          delay(25_000L)
+          if (_uiState.value.voiceCall.phase != VoiceCallPhase.ACTIVE) break
+          runCatching { repo.keepVoiceCallAlive(vmId) }
+        }
+      }
+
+    voiceTranscriptPollJob?.cancel()
+    voiceTranscriptPollJob =
+      viewModelScope.launch {
+        while (_uiState.value.voiceCall.phase == VoiceCallPhase.ACTIVE) {
+          delay(2_500L)
+          if (_uiState.value.voiceCall.phase != VoiceCallPhase.ACTIVE) break
+          runCatching {
+            val activeSid = _uiState.value.activeSessionId
+            val (maxSeq, msgs) = repo.fetchHistory(sessionId = activeSid, limit = 30)
+            _uiState.update { state ->
+              if (state.activeSessionId != activeSid || msgs.isEmpty()) {
+                state
+              } else if (maxSeq > state.lastHistorySeq || msgs.size != state.messages.size) {
+                state.copy(
+                  messages = msgs,
+                  lastHistorySeq = maxOf(state.lastHistorySeq, maxSeq),
+                )
+              } else {
+                state
+              }
+            }
+          }
+        }
+      }
+  }
+
+  fun endLiveVoiceCall() {
+    voiceKeepAliveJob?.cancel()
+    voiceTranscriptPollJob?.cancel()
+    _uiState.update {
+      it.copy(
+        voiceCall = VoiceCallUiState(phase = VoiceCallPhase.IDLE),
+      )
+    }
+    refreshCurrentHistory()
+  }
+
+  fun toggleVoiceMicMuted() {
+    _uiState.update { state ->
+      val nextMuted = !state.voiceCall.isMicMuted
+      state.copy(
+        voiceCall =
+          state.voiceCall.copy(
+            isMicMuted = nextMuted,
+            statusText = if (nextMuted) "Mic muted" else if (state.voiceCall.webSessionReady) "Live" else state.voiceCall.statusText,
+          ),
+      )
+    }
+  }
+
+  fun toggleVoiceSpeaker() {
+    _uiState.update { state ->
+      state.copy(
+        voiceCall =
+          state.voiceCall.copy(
+            isSpeakerOn = !state.voiceCall.isSpeakerOn,
+          ),
+      )
+    }
+  }
+
+  fun onWebVoiceStateChanged(ready: Boolean, statusText: String) {
+    _uiState.update { state ->
+      if (state.voiceCall.phase == VoiceCallPhase.IDLE) return@update state
+      state.copy(
+        voiceCall =
+          state.voiceCall.copy(
+            webSessionReady = ready,
+            statusText =
+              if (state.voiceCall.isMicMuted && ready) "Mic muted"
+              else statusText,
+          ),
+      )
+    }
+  }
+
   fun resetAndDisconnect() {
     connectJob?.cancel()
     searchJob?.cancel()
+    eventObserverJob?.cancel()
+    voiceKeepAliveJob?.cancel()
+    voiceTranscriptPollJob?.cancel()
     repo.disconnect()
     _uiState.value = MuseWorkspaceUiState()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    eventObserverJob?.cancel()
+    voiceKeepAliveJob?.cancel()
+    voiceTranscriptPollJob?.cancel()
+    repo.disconnect()
   }
 
   fun clearWorkspaceError() {
@@ -327,16 +559,32 @@ class MuseWorkspaceViewModel(
           )
         loadHistoryInternal(activeSid)
         loadSessionsInternal()
-        if (replies.isEmpty() && _uiState.value.streamingReplyText.isNotBlank()) {
-          val fallbackMsg =
-            ChatMessageItem(
-              id = "stream_${System.currentTimeMillis()}",
-              seq = _uiState.value.lastHistorySeq + 1,
-              isUser = false,
-              text = _uiState.value.streamingReplyText,
-              timestampMs = System.currentTimeMillis(),
-            )
-          _uiState.update { it.copy(messages = it.messages + fallbackMsg) }
+        _uiState.update { state ->
+          val existingIds = state.messages.map { it.id }.toHashSet()
+          val existingImgs = state.messages.mapNotNull { it.imageUrl }.toHashSet()
+          val extraReplies =
+            replies.filter { r ->
+              !existingIds.contains(r.id) && (r.imageUrl == null || !existingImgs.contains(r.imageUrl))
+            }
+          when {
+            extraReplies.isNotEmpty() ->
+              state.copy(
+                messages = state.messages + extraReplies,
+                lastHistorySeq = maxOf(state.lastHistorySeq, extraReplies.maxOf { it.seq }),
+              )
+            replies.isEmpty() && state.streamingReplyText.isNotBlank() -> {
+              val fallbackMsg =
+                ChatMessageItem(
+                  id = "stream_${System.currentTimeMillis()}",
+                  seq = state.lastHistorySeq + 1,
+                  isUser = false,
+                  text = state.streamingReplyText,
+                  timestampMs = System.currentTimeMillis(),
+                )
+              state.copy(messages = state.messages + fallbackMsg)
+            }
+            else -> state
+          }
         }
       } catch (e: Throwable) {
         _uiState.update {
@@ -546,14 +794,20 @@ class MuseWorkspaceViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingTasks = true, workspaceError = null) }
       try {
-        val (tasks, acts, approvals) = repo.fetchTasksActivityAndApprovals()
-        _uiState.update {
-          it.copy(
-            taskItems = tasks,
-            activityItems = acts,
-            approvalItems = approvals,
-            isLoadingTasks = false,
-          )
+        coroutineScope {
+          val tasksDef = async { repo.fetchTasksActivityAndApprovals() }
+          val soulMemDef = async { runCatching { repo.fetchSoulAndMemory() }.getOrDefault(SoulMemoryOverview()) }
+          val (tasks, acts, approvals) = tasksDef.await()
+          val soulMem = soulMemDef.await()
+          _uiState.update {
+            it.copy(
+              taskItems = tasks,
+              activityItems = acts,
+              approvalItems = approvals,
+              soulMemory = soulMem,
+              isLoadingTasks = false,
+            )
+          }
         }
       } catch (e: Throwable) {
         _uiState.update {
@@ -600,10 +854,47 @@ class MuseWorkspaceViewModel(
   private suspend fun loadOverviewInternal() {
     _uiState.update { it.copy(isLoadingOverview = true) }
     try {
-      val overview = repo.fetchAccountOverview()
-      _uiState.update { it.copy(overview = overview, isLoadingOverview = false) }
+      coroutineScope {
+        val overviewDef = async { repo.fetchAccountOverview() }
+        val stripeKeyDef = async { runCatching { repo.fetchStripePublishableKey() }.getOrNull() }
+        val overview = overviewDef.await()
+        val stripeKey = stripeKeyDef.await()
+        _uiState.update {
+          it.copy(
+            overview = overview,
+            stripePublishableKey = stripeKey ?: it.stripePublishableKey,
+            isLoadingOverview = false,
+          )
+        }
+      }
     } catch (_: Throwable) {
       _uiState.update { it.copy(isLoadingOverview = false) }
+    }
+  }
+
+  fun revealMyInviteCode() {
+    if (_uiState.value.isRevealingInviteCode) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRevealingInviteCode = true) }
+      try {
+        val updatedInvite = repo.revealInviteCode()
+        _uiState.update {
+          it.copy(
+            overview = it.overview.copy(inviteInfo = updatedInvite),
+            isRevealingInviteCode = false,
+            snackMessage =
+              if (updatedInvite.code.isNotBlank()) "Referral code: ${updatedInvite.code}"
+              else "Referral status updated",
+          )
+        }
+      } catch (e: Throwable) {
+        _uiState.update {
+          it.copy(
+            isRevealingInviteCode = false,
+            workspaceError = "Could not reveal invite code: ${e.message}",
+          )
+        }
+      }
     }
   }
 

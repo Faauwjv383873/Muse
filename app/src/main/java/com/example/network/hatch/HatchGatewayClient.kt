@@ -9,15 +9,24 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -49,6 +58,10 @@ class HatchGatewayClient(
 ) {
   private val connectMutex = Mutex()
   private val sendMutex = Mutex()
+  private val subscribeMutex = Mutex()
+
+  private val _chatEvents = MutableSharedFlow<JsonObject>(extraBufferCapacity = 128)
+  val chatEvents: SharedFlow<JsonObject> = _chatEvents.asSharedFlow()
 
   @Volatile
   private var activeSession: ActiveTunnelSession? = null
@@ -73,6 +86,144 @@ class HatchGatewayClient(
       val fresh = openTunnelWithWakeRetry()
       activeSession = fresh
       fresh
+    }
+  }
+
+  /**
+   * Opens and maintains a persistent POST /chat/subscribe stream on the active Noise tunnel.
+   * Hatch VM requires an active chat.subscribe stream before /api/nodes/register succeeds.
+   */
+  suspend fun ensureSubscribed(afterChatEventSeq: Long = 0L) {
+    val session = ensureConnected()
+    if (session.hasActiveSubscription) return
+
+    subscribeMutex.withLock {
+      val current = ensureConnected()
+      if (current.hasActiveSubscription) return@withLock
+
+      val readySignal = CompletableDeferred<Unit>()
+      val subBody =
+        """{"after_stream_seq":0,"after_chat_event_seq":$afterChatEventSeq,"capabilities":["chat_cancel","delta_stream","custom_reactions","custom_reactions_facebook_thumbs_up_v1"]}"""
+
+      val job =
+        current.scope.launch {
+          val payloadBytes = subBody.toByteArray(Charsets.UTF_8)
+          val headers =
+            listOf(
+              WireCodec.WireHeader("x-request-id", UUID.randomUUID().toString()),
+              WireCodec.WireHeader("x-app-id", "hatch-web"),
+              WireCodec.WireHeader("Accept-Language", current.bootstrap.locale),
+              WireCodec.WireHeader("content-type", "application/json"),
+            )
+
+          val opened =
+            runCatching {
+              current.openStream("POST", "/chat/subscribe", headers, payloadBytes, WireCodec.SERVICE_DAEMON)
+            }.getOrElse { err ->
+              if (!readySignal.isCompleted) readySignal.completeExceptionally(err)
+              return@launch
+            }
+
+          val (streamId, channel) = opened
+          current.hasActiveSubscription = true
+          // Mark ready as soon as stream frame is dispatched on the wire; also wait briefly below for 200 ack if sent immediately.
+          val lineBuffer = StringBuilder()
+
+          inspectorStore.record { seq ->
+            HttpInspectorEntry(
+              sequence = seq,
+              method = "RPC SUB",
+              url = "wss://hatch.metaaivm.com/vm/${current.bootstrap.vmId}/chat/subscribe",
+              host = "hatch.metaaivm.com",
+              path = "/chat/subscribe",
+              statusCode = 200,
+              statusMessage = "Noise Subscribe Open",
+              durationMs = 0L,
+              requestHeaders = headers.map { InspectorHeader(it.key, it.value) },
+              requestBody = subBody,
+              responseHeaders = emptyList(),
+              responseBody = "Persistent chat.subscribe stream active (streamId=$streamId)",
+            )
+          }
+
+          if (!readySignal.isCompleted) {
+            readySignal.complete(Unit)
+          }
+
+          try {
+            while (current.isAlive) {
+              val frame = channel.receiveCatching().getOrNull() ?: break
+              var endBody = false
+              when (val k = frame.kind) {
+                is WireCodec.ServiceFrameKind.Response -> {
+                  if (k.response.status >= 400) {
+                    val errText = k.response.body.toString(Charsets.UTF_8)
+                    inspectorStore.record { seq ->
+                      HttpInspectorEntry(
+                        sequence = seq,
+                        method = "RPC SUB",
+                        url = "wss://hatch.metaaivm.com/vm/${current.bootstrap.vmId}/chat/subscribe",
+                        host = "hatch.metaaivm.com",
+                        path = "/chat/subscribe",
+                        statusCode = k.response.status,
+                        statusMessage = "Noise Subscribe ${k.response.status}",
+                        durationMs = 0L,
+                        requestHeaders = headers.map { InspectorHeader(it.key, it.value) },
+                        requestBody = subBody,
+                        responseHeaders = emptyList(),
+                        responseBody = errText.take(2_000),
+                        errorMessage = "RPC HTTP ${k.response.status}",
+                      )
+                    }
+                    break
+                  }
+                  if (k.response.body.isNotEmpty()) {
+                    lineBuffer.append(k.response.body.toString(Charsets.UTF_8))
+                  }
+                  endBody = k.response.endBody
+                }
+                is WireCodec.ServiceFrameKind.BodyChunk -> {
+                  if (k.data.isNotEmpty()) {
+                    lineBuffer.append(k.data.toString(Charsets.UTF_8))
+                  }
+                  endBody = k.endBody
+                }
+                is WireCodec.ServiceFrameKind.Reset -> break
+                WireCodec.ServiceFrameKind.Unknown -> Unit
+              }
+
+              while (true) {
+                val newlineIdx = lineBuffer.indexOf("\n")
+                if (newlineIdx < 0) break
+                val line = lineBuffer.substring(0, newlineIdx).trim()
+                lineBuffer.delete(0, newlineIdx + 1)
+                if (line.isNotEmpty()) {
+                  val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull()
+                  if (obj != null) _chatEvents.tryEmit(obj)
+                }
+              }
+
+              if (endBody) {
+                val trailing = lineBuffer.toString().trim()
+                if (trailing.isNotEmpty()) {
+                  val obj = runCatching { json.parseToJsonElement(trailing).jsonObject }.getOrNull()
+                  if (obj != null) _chatEvents.tryEmit(obj)
+                }
+                break
+              }
+            }
+          } finally {
+            current.hasActiveSubscription = false
+            current.removeStream(streamId)
+          }
+        }
+
+      current.subscriptionJob = job
+      withTimeoutOrNull(3_000L) {
+        readySignal.await()
+      }
+      // Small grace window so the server processes chat.subscribe before node.register arrives
+      delay(200L)
     }
   }
 
@@ -226,6 +377,21 @@ class HatchGatewayClient(
   }
 
   /**
+   * Executes a unary HTTP-over-Noise RPC call against the personal VM and returns raw bytes + headers.
+   */
+  suspend fun callBytes(
+    verb: String,
+    path: String,
+    bodyJson: String? = null,
+    service: Int = WireCodec.SERVICE_DAEMON,
+    timeoutMs: Long = 35_000L,
+    emptyBody: Boolean = false,
+  ): Pair<List<WireCodec.WireHeader>, ByteArray> =
+    withContext(Dispatchers.IO) {
+      callBytesWithRetry(verb, path, bodyJson, service, timeoutMs, emptyBody, expectBinary = true)
+    }
+
+  /**
    * Executes a unary HTTP-over-Noise RPC call against the personal VM and decodes the JSON envelope.
    */
   suspend fun callJson(
@@ -237,7 +403,8 @@ class HatchGatewayClient(
     emptyBody: Boolean = false,
   ): JsonElement =
     withContext(Dispatchers.IO) {
-      val raw = callRawWithRetry(verb, path, bodyJson, service, timeoutMs, emptyBody)
+      val (_, rawBytes) = callBytesWithRetry(verb, path, bodyJson, service, timeoutMs, emptyBody, expectBinary = false)
+      val raw = rawBytes.toString(Charsets.UTF_8)
       if (raw.isBlank()) return@withContext JsonObject(emptyMap())
       val parsed = json.parseToJsonElement(raw)
       if (parsed is JsonObject) {
@@ -251,19 +418,20 @@ class HatchGatewayClient(
       parsed
     }
 
-  private suspend fun callRawWithRetry(
+  private suspend fun callBytesWithRetry(
     verb: String,
     path: String,
     bodyJson: String?,
     service: Int,
     timeoutMs: Long,
     emptyBody: Boolean,
-  ): String {
+    expectBinary: Boolean,
+  ): Pair<List<WireCodec.WireHeader>, ByteArray> {
     var retried = false
     while (true) {
       try {
         val session = ensureConnected(forceReconnect = retried)
-        return executeUnary(session, verb, path, bodyJson, service, timeoutMs, emptyBody)
+        return executeUnaryBytes(session, verb, path, bodyJson, service, timeoutMs, emptyBody, expectBinary)
       } catch (e: HatchGatewayException) {
         throw e
       } catch (e: Throwable) {
@@ -278,7 +446,7 @@ class HatchGatewayClient(
     }
   }
 
-  private suspend fun executeUnary(
+  private suspend fun executeUnaryBytes(
     session: ActiveTunnelSession,
     verb: String,
     path: String,
@@ -286,7 +454,8 @@ class HatchGatewayClient(
     service: Int,
     timeoutMs: Long,
     emptyBody: Boolean,
-  ): String {
+    expectBinary: Boolean,
+  ): Pair<List<WireCodec.WireHeader>, ByteArray> {
     val startNs = System.nanoTime()
     val payloadBytes =
       if (emptyBody || verb.equals("GET", ignoreCase = true) || bodyJson == null) {
@@ -306,6 +475,7 @@ class HatchGatewayClient(
 
     val (streamId, channel) = session.openStream(verb, path, headers, payloadBytes, service)
     val bodyOut = ByteArrayOutputStream()
+    val respHeaders = mutableListOf<WireCodec.WireHeader>()
     var status = -1
     var done = false
 
@@ -316,6 +486,7 @@ class HatchGatewayClient(
           when (val k = frame.kind) {
             is WireCodec.ServiceFrameKind.Response -> {
               status = k.response.status
+              respHeaders.addAll(k.response.headers)
               if (k.response.body.isNotEmpty()) {
                 bodyOut.write(k.response.body)
               }
@@ -339,7 +510,21 @@ class HatchGatewayClient(
     }
 
     val durationMs = (System.nanoTime() - startNs) / 1_000_000L
-    val bodyStr = bodyOut.toByteArray().toString(Charsets.UTF_8)
+    val rawBytes = bodyOut.toByteArray()
+    val contentType =
+      respHeaders.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value.orEmpty()
+    val isBinary =
+      expectBinary ||
+        contentType.startsWith("image/", ignoreCase = true) ||
+        contentType.contains("octet-stream", ignoreCase = true)
+
+    val inspectorBody =
+      if (isBinary && status in 200..299) {
+        "<binary Noise RPC body: ${rawBytes.size} bytes, content-type=$contentType>"
+      } else {
+        val bodyStr = rawBytes.toString(Charsets.UTF_8)
+        if (bodyStr.length > 8_000) bodyStr.take(8_000) + "\n...[truncated]" else bodyStr
+      }
 
     inspectorStore.record { seq ->
       HttpInspectorEntry(
@@ -353,16 +538,17 @@ class HatchGatewayClient(
         durationMs = durationMs,
         requestHeaders = headers.map { InspectorHeader(it.key, it.value) },
         requestBody = bodyJson,
-        responseHeaders = emptyList(),
-        responseBody = if (bodyStr.length > 8_000) bodyStr.take(8_000) + "\n...[truncated]" else bodyStr,
+        responseHeaders = respHeaders.map { InspectorHeader(it.key, it.value) },
+        responseBody = inspectorBody,
         errorMessage = if (status !in 200..299) "RPC HTTP $status" else null,
       )
     }
 
     if (status !in 200..299) {
-      throw HatchGatewayException(status, bodyStr.take(400).ifBlank { "RPC failed with HTTP $status" })
+      val errStr = rawBytes.toString(Charsets.UTF_8)
+      throw HatchGatewayException(status, errStr.take(400).ifBlank { "RPC failed with HTTP $status" })
     }
-    return bodyStr
+    return respHeaders to rawBytes
   }
 
   /**
@@ -448,6 +634,13 @@ class HatchGatewayClient(
     private val sendMutex: Mutex,
   ) {
     private val nextStreamId = AtomicLong(1L)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    var subscriptionJob: Job? = null
+
+    @Volatile
+    var hasActiveSubscription: Boolean = false
 
     @Volatile
     var isAlive: Boolean = true
@@ -513,6 +706,9 @@ class HatchGatewayClient(
     fun markDead(cause: Throwable?) {
       if (!isAlive) return
       isAlive = false
+      hasActiveSubscription = false
+      subscriptionJob?.cancel()
+      scope.cancel()
       val err = cause ?: IOException("Gateway tunnel closed")
       streams.values.forEach { it.close(err) }
       streams.clear()

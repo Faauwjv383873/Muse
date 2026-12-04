@@ -58,8 +58,14 @@ class MuseAuthRepository(context: Context) {
     if (isMuseHost(original.url)) {
       val path = original.url.encodedPath
       val isApiCall = path.startsWith("/api/")
-      if (isApiCall) {
-        builder.header("Origin", BASE_MUSE_URL)
+      val hasNextAction = original.header("next-action") != null
+      val hasRsc = original.header("rsc") != null
+      val isPost = original.method.equals("POST", ignoreCase = true)
+
+      if (isApiCall || hasNextAction || hasRsc || isPost) {
+        if (isApiCall || hasNextAction || isPost) {
+          builder.header("Origin", BASE_MUSE_URL)
+        }
         if (original.header("Referer") == null) {
           builder.header("Referer", "$BASE_MUSE_URL/")
         }
@@ -80,7 +86,7 @@ class MuseAuthRepository(context: Context) {
         }
 
         if (original.header("Accept") == null) {
-          builder.header("Accept", "*/*")
+          builder.header("Accept", if (hasNextAction) "text/x-component" else "*/*")
         }
       }
     }
@@ -140,6 +146,17 @@ class MuseAuthRepository(context: Context) {
   fun getSavedFrlAccountId(): String? = prefs.getString(KEY_FRL_ACCOUNT_ID, null)
 
   fun getSavedEmail(): String = prefs.getString(KEY_SAVED_EMAIL, "") ?: ""
+
+  fun getViewerId(): String? = prefs.getString(KEY_VIEWER_ID, null)
+
+  fun getSessionBindingId(): String? = prefs.getString(KEY_SESSION_BINDING_ID, null)
+
+  fun saveAuthCheckIdentity(viewerId: String?, sessionBindingId: String?) {
+    val editor = prefs.edit()
+    if (!viewerId.isNullOrBlank()) editor.putString(KEY_VIEWER_ID, viewerId)
+    if (!sessionBindingId.isNullOrBlank()) editor.putString(KEY_SESSION_BINDING_ID, sessionBindingId)
+    editor.apply()
+  }
 
   fun clearSession() {
     cookieJar.clearAll()
@@ -689,6 +706,21 @@ class MuseAuthRepository(context: Context) {
    */
   suspend fun bootstrapMetaSession(frlAccessToken: String): ApiCallOutcome<MetaBootstrapResult> =
     withContext(Dispatchers.IO) {
+      if (cookieJar.getCookieValue("datr", "meta.com").isNullOrBlank()) {
+        runCatching {
+          val seedReq =
+            Request.Builder()
+              .url("$META_AUTH_URL/")
+              .get()
+              .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+              )
+              .build()
+          client.newCall(seedReq).execute().close()
+        }
+      }
+
       val url = "$META_AUTH_URL/hatch/session/bootstrap/"
       val formBody = FormBody.Builder().add("frl_access_token", frlAccessToken).build()
 
@@ -697,8 +729,16 @@ class MuseAuthRepository(context: Context) {
           .url(url)
           .post(formBody)
           .header("Content-Type", "application/x-www-form-urlencoded")
+          .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+          )
           .header("Origin", BASE_MUSE_URL)
           .header("Referer", "$BASE_MUSE_URL/")
+          .header("Sec-Fetch-Site", "cross-site")
+          .header("Sec-Fetch-Mode", "navigate")
+          .header("Sec-Fetch-Dest", "document")
+          .header("Upgrade-Insecure-Requests", "1")
           .build()
 
       try {
@@ -762,13 +802,25 @@ class MuseAuthRepository(context: Context) {
       jsonBody = null,
     )
 
-  suspend fun checkAuthAdmission(): PostLoginCallResult =
-    executePostLoginEndpoint(
-      label = "Auth Check",
-      method = "POST",
-      url = "$BASE_MUSE_URL/api/auth/check",
-      jsonBody = null,
-    )
+  suspend fun checkAuthAdmission(): PostLoginCallResult {
+    val result =
+      executePostLoginEndpoint(
+        label = "Auth Check",
+        method = "POST",
+        url = "$BASE_MUSE_URL/api/auth/check",
+        jsonBody = null,
+      )
+    val raw = result.rawBody
+    if (result.isSuccess && !raw.isNullOrBlank()) {
+      runCatching {
+        val obj = json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+        val vId = (obj?.get("viewer_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+        val sbId = (obj?.get("session_binding_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+        saveAuthCheckIdentity(vId, sbId)
+      }
+    }
+    return result
+  }
 
   suspend fun statefulSharing(): PostLoginCallResult =
     executePostLoginEndpoint(
@@ -778,25 +830,77 @@ class MuseAuthRepository(context: Context) {
       jsonBody = "{}",
     )
 
-  suspend fun wakeVm(): PostLoginCallResult {
-    val wakePayload =
-      json.encodeToString(
-        VmWakeRequest(
-          vmId = UUID.randomUUID().toString(),
-          retryCount = 0,
-          connectAttemptId = UUID.randomUUID().toString(),
-          wakeTrigger = "mount",
-          openId = UUID.randomUUID().toString(),
-          awayMs = 0L,
+  suspend fun wakeVm(): PostLoginCallResult =
+    withContext(Dispatchers.IO) {
+      var realVmId: String? = null
+      var vmStatus: String? = null
+      var sessionRaw: String? = null
+      var sessionCode: Int? = null
+      runCatching {
+        val sessReq =
+          Request.Builder()
+            .url("$BASE_MUSE_URL/api/session?vm_state=live")
+            .get()
+            .header("Accept", "application/json")
+            .header("Referer", lastPostAuthReferer)
+            .build()
+        client.newCall(sessReq).execute().use { resp ->
+          sessionCode = resp.code
+          val rawBody = resp.body?.string().orEmpty()
+          sessionRaw = rawBody
+          if (resp.isSuccessful && rawBody.isNotBlank()) {
+            val obj = json.parseToJsonElement(rawBody) as? kotlinx.serialization.json.JsonObject
+            realVmId =
+              (obj?.get("vm_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                ?: (obj?.get("vmName") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            vmStatus = (obj?.get("status") as? kotlinx.serialization.json.JsonPrimitive)?.content
+          }
+        }
+      }
+
+      val resolvedVmId = realVmId
+      if (resolvedVmId.isNullOrBlank()) {
+        return@withContext PostLoginCallResult(
+          label = "VM Wake",
+          method = "GET",
+          endpoint = "$BASE_MUSE_URL/api/session?vm_state=live",
+          statusCode = sessionCode,
+          rawBody = sessionRaw?.ifBlank { "(no vm_id assigned yet)" },
+          errorMessage = null,
+          isLoading = false,
         )
+      }
+
+      if (vmStatus.equals("live", ignoreCase = true) || vmStatus.equals("ready", ignoreCase = true) || vmStatus.equals("running", ignoreCase = true)) {
+        return@withContext PostLoginCallResult(
+          label = "VM Wake",
+          method = "GET",
+          endpoint = "$BASE_MUSE_URL/api/session?vm_state=live",
+          statusCode = sessionCode ?: 200,
+          rawBody = sessionRaw,
+          errorMessage = null,
+          isLoading = false,
+        )
+      }
+
+      val wakePayload =
+        json.encodeToString(
+          VmWakeRequest(
+            vmId = resolvedVmId,
+            retryCount = 0,
+            connectAttemptId = UUID.randomUUID().toString(),
+            wakeTrigger = "mount",
+            openId = UUID.randomUUID().toString(),
+            awayMs = 0L,
+          )
+        )
+      executePostLoginEndpoint(
+        label = "VM Wake",
+        method = "POST",
+        url = "$BASE_MUSE_URL/api/hatch/vm/wake",
+        jsonBody = wakePayload,
       )
-    return executePostLoginEndpoint(
-      label = "VM Wake",
-      method = "POST",
-      url = "$BASE_MUSE_URL/api/hatch/vm/wake",
-      jsonBody = wakePayload,
-    )
-  }
+    }
 
   private fun postCaaEvents(events: List<CaaEventItem>) {
     val url = "$BASE_MUSE_URL/api/auth/caa-events"
@@ -919,5 +1023,7 @@ class MuseAuthRepository(context: Context) {
     private const val KEY_FRL_ACCOUNT_ID = "frl_account_id"
     private const val KEY_SAVED_EMAIL = "saved_email"
     private const val KEY_NODE_ID = "hatch_node_id"
+    private const val KEY_VIEWER_ID = "viewer_id"
+    private const val KEY_SESSION_BINDING_ID = "session_binding_id"
   }
 }

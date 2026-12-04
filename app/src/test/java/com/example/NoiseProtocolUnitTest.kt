@@ -158,4 +158,26 @@ class NoiseProtocolUnitTest {
     assertEquals(1, tasks.size)
     assertEquals("Daily check", tasks[0].title)
   }
+
+  @Test
+  fun `muse json parsers extract base64, fileserver-read, relative vm path images, and soul memory`() {
+    val historyWithImages = json.parseToJsonElement(
+      """{"chat_events":[
+        {"seq":20,"event_name":"delta.presentation","reply_to_message_id":"m-parent","payload":{"kind":"image","data":{"file_path":"outputs/bird.png","display_text":"Here is a bird"}}},
+        {"seq":21,"event_name":"delta.presentation","payload":{"kind":"image","data":{"b64_json":"iVBORw0KGgo=","mime_type":"image/png"}}},
+        {"seq":22,"event_name":"message.assistant","payload":{"role":"assistant","display_text":"Saved ![img](/api/session/fileserver-read?path=bird2.png)"}}
+      ]}"""
+    )
+    val (maxSeq, msgs) = MuseJsonParsers.parseHistoryEvents(historyWithImages)
+    assertEquals(22L, maxSeq)
+    assertEquals(3, msgs.size)
+    assertEquals("m-parent", msgs[0].replyToMessageId)
+    assertEquals("noise-vm://fileserver-read?path=outputs%2Fbird.png", msgs[0].imageUrl)
+    assertEquals("data:image/png;base64,iVBORw0KGgo=", msgs[1].imageUrl)
+    assertEquals("https://muse.ai/api/session/fileserver-read?path=bird2.png", msgs[2].imageUrl)
+
+    assertEquals("Helpful persona", MuseJsonParsers.extractTextPayload("""{"content":"Helpful persona"}"""))
+    val entries = MuseJsonParsers.extractMemoryEntries("""{"entries":[{"text":"Prefers Bengali"},{"text":"Likes birds"}]}""")
+    assertEquals(listOf("Prefers Bengali", "Likes birds"), entries)
+  }
 }

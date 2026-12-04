@@ -69,10 +69,11 @@ class HatchBootstrap(
       var sessionUnavailableReason: String? = null
 
       val sessionObj = getSessionJson()
+      val sessionStatus = sessionObj?.str("status")
       if (sessionObj != null) {
         vmId = sessionObj.str("vm_id") ?: sessionObj.str("vmName")
         gatewayUrl = sessionObj.str("endpoint_url") ?: sessionObj.str("gateway_url") ?: sessionObj.str("gatewayUrl")
-        val status = sessionObj.str("status")
+        val status = sessionStatus
         if (vmId.isNullOrBlank() || status == "none" || status == "unavailable") {
           val leaseObj = leaseStandardVm(accessToken)
           if (leaseObj != null) {
@@ -137,7 +138,11 @@ class HatchBootstrap(
       val resolvedGatewayUrl = gatewayUrl?.takeIf { it.isNotBlank() }
         ?: "wss://$resolvedVmId.metaaivm.com/"
 
-      if (wakeFirst) {
+      val alreadyLive =
+        sessionStatus.equals("live", ignoreCase = true) ||
+          sessionStatus.equals("ready", ignoreCase = true) ||
+          sessionStatus.equals("running", ignoreCase = true)
+      if (wakeFirst && !alreadyLive) {
         wakeVm(resolvedVmId, accessToken, retryCount = 0, wakeTrigger = "mount")
       }
 
@@ -233,7 +238,12 @@ class HatchBootstrap(
       client.newCall(req).execute().use { resp ->
         val raw = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) return@use null
-        json.parseToJsonElement(raw).jsonObject.str("access_token")
+        val obj = json.parseToJsonElement(raw).jsonObject
+        authRepository.saveAuthCheckIdentity(
+          viewerId = obj.str("viewer_id"),
+          sessionBindingId = obj.str("session_binding_id"),
+        )
+        obj.str("access_token")
       }
     }.getOrNull()
   }

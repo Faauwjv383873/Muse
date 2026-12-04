@@ -1,7 +1,11 @@
 package com.example.ui.workspace
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +19,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.CheckBox
@@ -27,6 +33,8 @@ import androidx.compose.material.icons.rounded.Newspaper
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
@@ -47,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -63,6 +72,7 @@ import com.example.network.StoredCookie
 import com.example.network.workspace.ChatSessionSummary
 import com.example.network.workspace.MuseNavTab
 import com.example.network.workspace.VmConnectionPhase
+import com.example.network.workspace.VoiceCallPhase
 import com.example.ui.AuthUiState
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.theme.LocalMuseExtendedColors
@@ -84,11 +94,43 @@ fun MuseWorkspaceShell(
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
   val extended = LocalMuseExtendedColors.current
+  val imageLoader =
+    remember(workspaceViewModel, context) {
+      workspaceViewModel.getImageLoader(context.applicationContext)
+    }
 
   var showNewChatDialog by rememberSaveable { mutableStateOf(false) }
   var newChatTitle by rememberSaveable { mutableStateOf("") }
   var renameTarget by rememberSaveable { mutableStateOf<String?>(null) }
   var renameTitle by rememberSaveable { mutableStateOf("") }
+
+  val micPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        workspaceViewModel.startLiveVoiceCall()
+      } else {
+        Toast.makeText(
+          context,
+          "Microphone permission is required to talk to Muse",
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
+    }
+
+  val startOrToggleVoiceCall: () -> Unit = {
+    if (workspaceState.voiceCall.phase != VoiceCallPhase.IDLE) {
+      workspaceViewModel.endLiveVoiceCall()
+    } else if (
+      ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    ) {
+      workspaceViewModel.startLiveVoiceCall()
+    } else {
+      micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+  }
+
+  MuseVoiceAudioController(voiceCall = workspaceState.voiceCall)
 
   LaunchedEffect(Unit) {
     if (workspaceState.vmPhase == VmConnectionPhase.DISCONNECTED) {
@@ -268,16 +310,30 @@ fun MuseWorkspaceShell(
                     overflow = TextOverflow.Ellipsis,
                   )
                 }
-                IconButton(
-                  onClick = { workspaceViewModel.refreshSessions() },
-                  modifier = Modifier.size(36.dp),
-                ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Refresh chat",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(20.dp),
-                  )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                  val isCallActive = workspaceState.voiceCall.phase != VoiceCallPhase.IDLE
+                  IconButton(
+                    onClick = startOrToggleVoiceCall,
+                    modifier = Modifier.size(36.dp).testTag("topbar_voice_call_button"),
+                  ) {
+                    Icon(
+                      imageVector = if (isCallActive) Icons.Rounded.CallEnd else Icons.Rounded.Call,
+                      contentDescription = stringResource(R.string.cd_talk_to_muse),
+                      tint = if (isCallActive) Color(0xFFD93025) else MaterialTheme.colorScheme.onSurface,
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
+                  IconButton(
+                    onClick = { workspaceViewModel.refreshSessions() },
+                    modifier = Modifier.size(36.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Refresh,
+                      contentDescription = "Refresh chat",
+                      tint = MaterialTheme.colorScheme.onSurface,
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
                 }
               }
 
@@ -329,6 +385,7 @@ fun MuseWorkspaceShell(
                     if (avatarUrl.isNotBlank()) {
                       coil.compose.SubcomposeAsyncImage(
                         model = coil.request.ImageRequest.Builder(LocalContext.current).data(avatarUrl).crossfade(true).build(),
+                        imageLoader = imageLoader,
                         contentDescription = "Muse Mascot",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().clip(CircleShape),
@@ -530,10 +587,20 @@ fun MuseWorkspaceShell(
       },
     ) { innerPadding ->
       Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+        if (workspaceState.voiceCall.phase == VoiceCallPhase.ACTIVE) {
+          MuseVoiceWebEngine(
+            targetUrl = workspaceState.voiceCall.targetUrl,
+            cookies = workspaceViewModel.getCookiesSnapshot(),
+            isMicMuted = workspaceState.voiceCall.isMicMuted,
+            onWebVoiceStateChanged = workspaceViewModel::onWebVoiceStateChanged,
+            modifier = Modifier.align(Alignment.TopStart),
+          )
+        }
         when (workspaceState.activeTab) {
           MuseNavTab.CHAT -> {
             MuseChatScreen(
               uiState = workspaceState,
+              imageLoader = imageLoader,
               onComposerChange = workspaceViewModel::onComposerTextChanged,
               onSendMessage = workspaceViewModel::sendMessage,
               onNewChatClick = {
@@ -543,6 +610,10 @@ fun MuseWorkspaceShell(
               onReconnectVm = { workspaceViewModel.connectWorkspace(forceReconnect = true) },
               onOpenInspector = onOpenInspector,
               onDismissError = workspaceViewModel::clearWorkspaceError,
+              onStartVoiceCall = startOrToggleVoiceCall,
+              onEndVoiceCall = workspaceViewModel::endLiveVoiceCall,
+              onToggleVoiceMute = workspaceViewModel::toggleVoiceMicMuted,
+              onToggleVoiceSpeaker = workspaceViewModel::toggleVoiceSpeaker,
             )
           }
           MuseNavTab.FEED -> {
@@ -601,6 +672,7 @@ fun MuseWorkspaceShell(
               onOpenRedeemDialog = workspaceViewModel::openRedeemDialog,
               onCloseRedeemDialog = workspaceViewModel::closeRedeemDialog,
               onRedeemCode = workspaceViewModel::redeemReferralCode,
+              onRevealInviteCode = workspaceViewModel::revealMyInviteCode,
               onSignOut = {
                 workspaceViewModel.resetAndDisconnect()
                 onSignOut()

@@ -100,4 +100,8 @@
     <string name="cd_new_chat">New chat</string>
     <string name="cd_refresh_chats">Refresh chats</string>
     <string name="cd_send_message">Send message</string>
+    <string name="cd_talk_to_muse">Talk to Muse</string>
+    <string name="cd_voice_speaker">Toggle speaker</string>
+    <string name="cd_voice_mute">Toggle microphone mute</string>
+    <string name="cd_voice_end_call">End call</string>
 </resources>

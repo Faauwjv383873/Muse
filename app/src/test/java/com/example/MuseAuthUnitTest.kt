@@ -8,8 +8,10 @@ import com.example.network.RestartAuthResponse
 import com.example.network.SelectAccountRequest
 import com.example.network.SendOtpResponse
 import com.example.network.VmWakeRequest
+import com.example.network.workspace.MuseJsonParsers
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
@@ -156,11 +158,21 @@ class MuseAuthUnitTest {
   }
 
   @Test
-  fun `parses invite eligibility and 1 billion token balance correctly`() {
+  fun `parses invite eligibility, referral code reveal, and 1 billion token balance correctly`() {
     val inviteJson =
-      """{"invite_state":"ELIGIBLE","show_gift":true,"title":"Invite friends and get additional usage","subtitle":"Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.","has_redeemed_invite_code":false}"""
-    assertTrue(inviteJson.contains("ELIGIBLE"))
-    assertTrue(inviteJson.contains("has_redeemed_invite_code"))
+      """{"invite_state":"ELIGIBLE","show_gift":true,"title":"Invite friends and get additional usage","subtitle":"Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.","has_redeemed_invite_code":false,"code":"0U15UJ","invite_link":"https://muse.ai/join?code=0U15UJ","max_uses":30,"use_count":1,"uses_remaining":29,"gift_video":"https://cdn.example/gift.mp4"}"""
+    val inviteObj = json.parseToJsonElement(inviteJson).jsonObject
+    val hiddenInvite = MuseJsonParsers.parseInviteInfo(inviteObj, isRevealed = false)
+    assertEquals("0U15UJ", hiddenInvite.code)
+    assertEquals("https://muse.ai/join?code=0U15UJ", hiddenInvite.inviteLink)
+    assertEquals(30, hiddenInvite.maxUses)
+    assertEquals(1, hiddenInvite.useCount)
+    assertEquals(29, hiddenInvite.usesRemaining)
+    assertFalse(hiddenInvite.isRevealed)
+    assertEquals("https://cdn.example/gift.mp4", hiddenInvite.giftVideoUrl)
+
+    val revealedInvite = MuseJsonParsers.parseInviteInfo(inviteObj, isRevealed = true)
+    assertTrue(revealedInvite.isRevealed)
 
     val redeemResponseJson =
       """{"success":true,"redemptionStatus":"redeemed","waitlistStatus":"admitted"}"""
@@ -170,5 +182,24 @@ class MuseAuthUnitTest {
       """1:{"subscriptionType":"FREE","tierId":"hatch_free","percentUsed":0,"statusSubtitle":"Weekly limit resets on Dec 11","topupBalance":40000000,"topupTotal":40000000,"topupRowLabel":"Additional tokens","topupRowValueLabel":"0% used (1B tokens left)"}"""
     val topRowValue = Regex(""""topupRowValueLabel"\s*:\s*"([^"]+)"""").find(serverActionResponse)?.groupValues?.get(1)
     assertEquals("0% used (1B tokens left)", topRowValue)
+  }
+
+  @Test
+  fun `parses voice avatar presentation enabled and builds resume wake payload`() {
+    assertTrue(MuseJsonParsers.parseAvatarPresentationEnabled("""{"result":{"data":true}}"""))
+    assertFalse(MuseJsonParsers.parseAvatarPresentationEnabled("""{"result":{"data":false}}"""))
+    assertTrue(MuseJsonParsers.parseAvatarPresentationEnabled(""))
+
+    val wakeJson =
+      MuseJsonParsers.buildVoiceWakeResumePayload(
+        vmId = "44b8745c-9a14-493c-a81e-60d3657c9733",
+        connectAttemptId = "fdb68391-df2e-4f6e-a109-51a8eb3c9123",
+        retryCount = 0,
+        wakeTrigger = "resume",
+      )
+    assertTrue(wakeJson.contains(""""vm_id":"44b8745c-9a14-493c-a81e-60d3657c9733""""))
+    assertTrue(wakeJson.contains(""""retry_count":0"""))
+    assertTrue(wakeJson.contains(""""connect_attempt_id":"fdb68391-df2e-4f6e-a109-51a8eb3c9123""""))
+    assertTrue(wakeJson.contains(""""wake_trigger":"resume""""))
   }
 }

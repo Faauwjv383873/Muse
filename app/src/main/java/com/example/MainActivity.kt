@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -72,14 +73,6 @@ class MainActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
 
-    val authRepo = com.example.network.MuseAuthRepository(applicationContext)
-    coil.Coil.setImageLoader {
-      coil.ImageLoader.Builder(applicationContext)
-        .okHttpClient { authRepo.httpClient }
-        .crossfade(true)
-        .build()
-    }
-
     setContent {
       MuseAuthTheme {
         MuseAuthApp()
@@ -90,8 +83,17 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
+  val context = LocalContext.current
   val workspaceViewModel: MuseWorkspaceViewModel =
     viewModel(factory = remember(viewModel) { MuseWorkspaceViewModel.Factory(viewModel.authRepository) })
+
+  val imageLoader =
+    remember(workspaceViewModel, context) {
+      workspaceViewModel.getImageLoader(context.applicationContext)
+    }
+  LaunchedEffect(imageLoader) {
+    coil.Coil.setImageLoader(imageLoader)
+  }
 
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val workspaceState by workspaceViewModel.uiState.collectAsStateWithLifecycle()

@@ -72,11 +72,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import coil.ImageLoader
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.network.workspace.ChatMessageItem
 import com.example.network.workspace.VmConnectionPhase
+import com.example.network.workspace.VoiceCallPhase
 import com.example.ui.theme.LocalMuseExtendedColors
 
 /**
@@ -111,12 +113,17 @@ fun Modifier.dashedBorder(
 @Composable
 fun MuseChatScreen(
   uiState: MuseWorkspaceUiState,
+  imageLoader: ImageLoader,
   onComposerChange: (String) -> Unit,
   onSendMessage: (String?) -> Unit,
   onNewChatClick: () -> Unit,
   onReconnectVm: () -> Unit,
   onOpenInspector: () -> Unit,
   onDismissError: () -> Unit,
+  onStartVoiceCall: () -> Unit,
+  onEndVoiceCall: () -> Unit,
+  onToggleVoiceMute: () -> Unit,
+  onToggleVoiceSpeaker: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -153,6 +160,7 @@ fun MuseChatScreen(
                 .data(fullScreenImageUrl)
                 .crossfade(true)
                 .build(),
+            imageLoader = imageLoader,
             contentDescription = fullScreenImageTitle,
             contentScale = ContentScale.Fit,
             modifier =
@@ -270,6 +278,7 @@ fun MuseChatScreen(
           items(uiState.messages, key = { it.id }) { msg ->
             ChatMessageRow(
               msg = msg,
+              imageLoader = imageLoader,
               onQuickReply = { optionText -> onSendMessage(optionText) },
               onViewImage = { url, title ->
                 fullScreenImageUrl = url
@@ -286,6 +295,20 @@ fun MuseChatScreen(
             }
           }
         }
+      }
+
+      if (uiState.voiceCall.phase != VoiceCallPhase.IDLE) {
+        MuseFloatingAvatarCard(
+          voiceCall = uiState.voiceCall,
+          agentName = uiState.overview.agentName,
+          onToggleSpeaker = onToggleVoiceSpeaker,
+          onToggleMute = onToggleVoiceMute,
+          onEndCall = onEndVoiceCall,
+          modifier =
+            Modifier
+              .align(Alignment.BottomEnd)
+              .padding(end = 14.dp, bottom = 12.dp),
+        )
       }
     }
 
@@ -351,25 +374,35 @@ fun MuseChatScreen(
         }
 
         val hasText = uiState.composerText.isNotBlank()
+        val isVoiceActive = uiState.voiceCall.phase != VoiceCallPhase.IDLE
         val canSend =
           hasText &&
             !uiState.isSendingMessage &&
             uiState.vmPhase == VmConnectionPhase.CONNECTED
+        val canToggleVoice =
+          !hasText &&
+            !uiState.isSendingMessage &&
+            (isVoiceActive || uiState.vmPhase == VmConnectionPhase.CONNECTED)
 
         Surface(
           shape = CircleShape,
           color =
-            if (canSend) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.surfaceContainerHigh,
+            when {
+              canSend -> MaterialTheme.colorScheme.primary
+              isVoiceActive && !hasText -> Color(0xFFFEE2E2)
+              else -> MaterialTheme.colorScheme.surfaceContainerHigh
+            },
           modifier = Modifier.size(46.dp),
         ) {
           IconButton(
             onClick = {
               if (canSend) {
                 onSendMessage(null)
+              } else if (canToggleVoice) {
+                if (isVoiceActive) onEndVoiceCall() else onStartVoiceCall()
               }
             },
-            enabled = canSend || !hasText,
+            enabled = canSend || canToggleVoice,
             modifier = Modifier.testTag("chat_send_button"),
           ) {
             if (uiState.isSendingMessage) {
@@ -389,8 +422,10 @@ fun MuseChatScreen(
             } else {
               Icon(
                 imageVector = Icons.Rounded.Mic,
-                contentDescription = "Dictation",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                contentDescription = stringResource(R.string.cd_talk_to_muse),
+                tint =
+                  if (isVoiceActive) Color(0xFFD93025)
+                  else MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
           }
@@ -403,6 +438,7 @@ fun MuseChatScreen(
 @Composable
 private fun ChatMessageRow(
   msg: ChatMessageItem,
+  imageLoader: ImageLoader,
   onQuickReply: (String) -> Unit,
   onViewImage: (String, String) -> Unit,
 ) {
@@ -494,6 +530,7 @@ private fun ChatMessageRow(
                       .data(msg.imageUrl)
                       .crossfade(true)
                       .build(),
+                  imageLoader = imageLoader,
                   contentDescription = msg.text.ifBlank { "Muse Image" },
                   contentScale = ContentScale.FillWidth,
                   modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 340.dp),

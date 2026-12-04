@@ -98,6 +98,7 @@ fun MuseSettingsScreen(
   onOpenRedeemDialog: () -> Unit,
   onCloseRedeemDialog: () -> Unit,
   onRedeemCode: (String) -> Unit,
+  onRevealInviteCode: () -> Unit,
   onSignOut: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -201,6 +202,62 @@ fun MuseSettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
               )
+            }
+          }
+
+          val myInvite = overview.inviteInfo
+          if (myInvite != null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "Your referral code (${myInvite.usesRemaining}/${myInvite.maxUses} uses left)",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              if (myInvite.isRevealed && myInvite.code.isNotBlank()) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                  ) {
+                    Text(
+                      text = myInvite.code,
+                      style = MaterialTheme.typography.titleMedium,
+                      fontWeight = FontWeight.Bold,
+                      color = MaterialTheme.colorScheme.onPrimaryContainer,
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Referral Code", myInvite.code))
+                      Toast.makeText(context, "Copied code ${myInvite.code}", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.testTag("dialog_copy_invite_code_button"),
+                  ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy")
+                  }
+                }
+              } else {
+                OutlinedButton(
+                  onClick = onRevealInviteCode,
+                  enabled = !workspaceState.isRevealingInviteCode,
+                  modifier = Modifier.testTag("dialog_reveal_invite_code_button"),
+                ) {
+                  if (workspaceState.isRevealingInviteCode) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                  }
+                  Text("Reveal my referral code")
+                }
+              }
             }
           }
         }
@@ -623,8 +680,15 @@ fun MuseSettingsScreen(
           SettingsNavRow(
             icon = Icons.Rounded.AccountBalanceWallet,
             title = "Wallet",
-            subtitle = overview.creditsDisplay.ifBlank { null },
-            onClick = { Toast.makeText(context, "Wallet: ${overview.planName} active", Toast.LENGTH_SHORT).show() },
+            subtitle =
+              listOfNotNull(
+                overview.creditsDisplay.takeIf { it.isNotBlank() },
+                if (!workspaceState.stripePublishableKey.isNullOrBlank()) "Stripe ready" else null,
+              ).joinToString(" • ").ifBlank { null },
+            onClick = {
+              val stripeState = if (!workspaceState.stripePublishableKey.isNullOrBlank()) "Stripe connected" else "Standard"
+              Toast.makeText(context, "Wallet: ${overview.planName.ifBlank { "Free" }} • $stripeState", Toast.LENGTH_SHORT).show()
+            },
           )
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
           SettingsNavRow(
@@ -703,25 +767,125 @@ fun MuseSettingsScreen(
         }
       }
 
-      // Referral redeem row (prominent gift card icon)
+      // Referral card: redeem a friend's code + reveal & share your own referral code
       Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         modifier = Modifier.fillMaxWidth(),
       ) {
-        SettingsNavRow(
-          icon = Icons.Rounded.CardGiftcard,
-          title = "Redeem referral code",
-          subtitle =
-            if (overview.inviteInfo?.hasRedeemedInviteCode == true || (overview.tokenUsage?.topupBalance ?: 0L) > 0L) {
-              "✓ 1B bonus tokens active"
-            } else {
-              "Get 1 billion tokens bonus"
-            },
-          iconTint = MaterialTheme.colorScheme.primary,
-          onClick = onOpenRedeemDialog,
-        )
+        Column {
+          SettingsNavRow(
+            icon = Icons.Rounded.CardGiftcard,
+            title = "Redeem referral code",
+            subtitle =
+              if (overview.inviteInfo?.hasRedeemedInviteCode == true || (overview.tokenUsage?.topupBalance ?: 0L) > 0L) {
+                "✓ 1B bonus tokens active"
+              } else {
+                "Get 1 billion tokens bonus"
+              },
+            iconTint = MaterialTheme.colorScheme.primary,
+            onClick = onOpenRedeemDialog,
+          )
+          val myInvite = overview.inviteInfo
+          if (myInvite != null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            Column(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = "Your referral code",
+                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "${myInvite.usesRemaining}/${myInvite.maxUses} uses left",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+
+              if (myInvite.isRevealed && myInvite.code.isNotBlank()) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                  ) {
+                    Text(
+                      text = myInvite.code,
+                      style = MaterialTheme.typography.titleMedium,
+                      fontWeight = FontWeight.Bold,
+                      color = MaterialTheme.colorScheme.onPrimaryContainer,
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Referral Code", myInvite.code))
+                      Toast.makeText(context, "Copied code ${myInvite.code}", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.testTag("copy_invite_code_button"),
+                  ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy Code")
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      val link =
+                        if (myInvite.inviteLink.contains(myInvite.code)) myInvite.inviteLink
+                        else "${myInvite.inviteLink}?code=${myInvite.code}"
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Invite Link", link))
+                      Toast.makeText(context, "Copied invite link", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.testTag("copy_invite_link_button"),
+                  ) {
+                    Text("Link")
+                  }
+                }
+              } else {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "••••••",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  Button(
+                    onClick = onRevealInviteCode,
+                    enabled = !workspaceState.isRevealingInviteCode,
+                    modifier = Modifier.testTag("reveal_invite_code_button"),
+                  ) {
+                    if (workspaceState.isRevealingInviteCode) {
+                      CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                      )
+                      Spacer(Modifier.width(6.dp))
+                    }
+                    Text("Reveal Code")
+                  }
+                }
+              }
+            }
+          }
+        }
       }
 
       // ==========================================

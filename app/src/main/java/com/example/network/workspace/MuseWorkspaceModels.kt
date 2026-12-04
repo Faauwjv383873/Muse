@@ -140,6 +140,19 @@ data class InviteInfo(
   val title: String = "Invite friends and get additional usage",
   val subtitle: String = "Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.",
   val hasRedeemedInviteCode: Boolean = false,
+  val code: String = "",
+  val inviteLink: String = "https://muse.ai/join",
+  val maxUses: Int = 30,
+  val useCount: Int = 0,
+  val usesRemaining: Int = 30,
+  val isRevealed: Boolean = false,
+  val giftVideoUrl: String = "",
+)
+
+data class SoulMemoryOverview(
+  val soulText: String = "",
+  val memoryText: String = "",
+  val memoryEntries: List<String> = emptyList(),
 )
 
 data class RedeemCodeResult(
@@ -177,6 +190,32 @@ data class MuseAccountOverview(
   val rawIdentityJson: String = "",
   val rawWalletJson: String = "",
   val rawHealthJson: String = "",
+)
+
+enum class VoiceCallPhase {
+  IDLE,
+  PREPARING,
+  ACTIVE,
+  ERROR,
+}
+
+data class VoiceCallUiState(
+  val phase: VoiceCallPhase = VoiceCallPhase.IDLE,
+  val avatarPresentationEnabled: Boolean = true,
+  val avatarIdleVideoUrl: String? = null,
+  val isMicMuted: Boolean = false,
+  val isSpeakerOn: Boolean = true,
+  val webSessionReady: Boolean = false,
+  val statusText: String = "",
+  val errorMessage: String? = null,
+  val targetUrl: String = "https://muse.ai/",
+)
+
+data class VoiceCallPreparation(
+  val vmId: String,
+  val avatarPresentationEnabled: Boolean,
+  val avatarIdleVideoUrl: String?,
+  val targetUrl: String,
 )
 
 /**
@@ -258,103 +297,138 @@ object MuseJsonParsers {
     var maxSeq = 0L
     val messages = mutableListOf<ChatMessageItem>()
 
-    for (el in events) {
+    for ((idx, el) in events.withIndex()) {
       val ev = el as? JsonObject ?: continue
       val seq = ev.longVal("seq") ?: 0L
       if (seq > maxSeq) maxSeq = seq
-
-      val eventName = ev.str("event_name", "event") ?: ""
-      val payload = ev.obj("payload")
-      val role = payload?.str("role") ?: ""
-      val isUser = eventName == "message.user" || role == "user"
-      val isAssistant =
-        eventName == "message.assistant" ||
-          eventName == "delta.presentation" ||
-          role == "assistant"
-
-      if (!isUser && !isAssistant) continue
-
-      val replyTo = ev.str("reply_to_message_id") ?: payload?.str("reply_to_message_id")
-      val rawText =
-        payload?.str("display_text", "fallback_text", "content", "text")
-          ?: ev.str("display_text", "content", "text")
-          ?: extractContentArrayText(payload?.arr("content"))
-          ?: ""
-
-      val quickReplies = extractWidgetOptions(payload)
-      val imageUrl = extractImageUrl(ev, payload, rawText)
-      val cleanedText = cleanWidgetTokens(stripIsolates(rawText))
-      val presentationKind =
-        if (eventName == "delta.presentation") {
-          payload?.str("kind") ?: if (imageUrl != null) "image" else "card"
-        } else if (imageUrl != null) {
-          "image"
-        } else {
-          null
-        }
-
-      if (cleanedText.isBlank() && quickReplies.isEmpty() && imageUrl == null) continue
-
-      val msgId =
-        payload?.str("message_id")
-          ?: ev.str("message_id")
-          ?: "seq_${seq}_${messages.size}"
-      val tsMs = ev.longVal("ts_ms", "created_at_ms") ?: payload?.longVal("ts_ms") ?: 0L
-
-      messages.add(
-        ChatMessageItem(
-          id = msgId,
-          seq = seq,
-          isUser = isUser,
-          text = cleanedText,
-          timestampMs = tsMs,
-          presentationKind = presentationKind,
-          imageUrl = imageUrl,
-          quickReplies = quickReplies,
-          replyToMessageId = replyTo,
-        )
-      )
+      val item = parseSingleChatEvent(ev, fallbackIndex = idx) ?: continue
+      messages.add(item)
     }
 
     return maxSeq to messages.sortedBy { it.seq }
   }
 
+  fun parseSingleChatEvent(ev: JsonObject, fallbackIndex: Int = 0): ChatMessageItem? {
+    val seq = ev.longVal("seq") ?: 0L
+    val eventName = ev.str("event_name", "event") ?: ""
+    val payload = ev.obj("payload")
+    val role = payload?.str("role") ?: ""
+    val isUser = eventName == "message.user" || role == "user"
+    val isAssistant =
+      eventName == "message.assistant" ||
+        eventName == "delta.presentation" ||
+        role == "assistant"
+
+    if (!isUser && !isAssistant) return null
+
+    val replyTo = ev.str("reply_to_message_id") ?: payload?.str("reply_to_message_id")
+    val rawText =
+      payload?.str("display_text", "fallback_text", "content", "text")
+        ?: ev.str("display_text", "content", "text")
+        ?: extractContentArrayText(payload?.arr("content") ?: payload?.arr("items") ?: payload?.arr("parts"))
+        ?: ""
+
+    val quickReplies = extractWidgetOptions(payload)
+    val imageUrl = extractImageUrl(ev, payload, rawText)
+    val cleanedText = cleanWidgetTokens(stripIsolates(rawText))
+    val presentationKind =
+      if (eventName == "delta.presentation") {
+        payload?.str("kind") ?: if (imageUrl != null) "image" else "card"
+      } else if (imageUrl != null) {
+        "image"
+      } else {
+        null
+      }
+
+    if (cleanedText.isBlank() && quickReplies.isEmpty() && imageUrl == null) return null
+
+    val msgId =
+      payload?.str("message_id")
+        ?: ev.str("message_id")
+        ?: "seq_${seq}_$fallbackIndex"
+    val tsMs = ev.longVal("ts_ms", "created_at_ms") ?: payload?.longVal("ts_ms") ?: 0L
+
+    return ChatMessageItem(
+      id = msgId,
+      seq = seq,
+      isUser = isUser,
+      text = cleanedText,
+      timestampMs = tsMs,
+      presentationKind = presentationKind,
+      imageUrl = imageUrl,
+      quickReplies = quickReplies,
+      replyToMessageId = replyTo,
+    )
+  }
+
   fun extractImageUrl(ev: JsonObject, payload: JsonObject?, rawText: String): String? {
-    // 1. Direct presentation or data fields
+    // 1. Direct presentation or data fields (URLs, data URIs, base64, or VM file paths)
     val presData = payload?.obj("data") ?: payload?.obj("presentation")?.obj("data") ?: payload?.obj("presentation")
+    val directBase64 = extractBase64DataUri(presData) ?: extractBase64DataUri(payload) ?: extractBase64DataUri(ev)
+    if (directBase64 != null) return directBase64
+
     val directUrl =
-      presData?.str("url", "image_url", "image", "uri", "src", "download_url", "media_url", "original_url", "thumbnail_url")
-        ?: payload?.str("url", "image_url", "image", "uri", "src", "media_url")
+      presData?.str("url", "image_url", "image", "uri", "src", "download_url", "media_url", "original_url", "thumbnail_url", "proxy_url", "file_path", "path")
+        ?: payload?.str("url", "image_url", "image", "uri", "src", "media_url", "file_path", "path")
         ?: ev.str("url", "image_url", "uri")
     if (!directUrl.isNullOrBlank()) {
       return normalizeUrl(directUrl)
     }
 
     // 2. Nested image/media object
-    val nestedImg = presData?.obj("image") ?: payload?.obj("image") ?: presData?.obj("media")
-    val nestedUrl = nestedImg?.str("url", "image_url", "uri", "src")
-    if (!nestedUrl.isNullOrBlank()) {
-      return normalizeUrl(nestedUrl)
+    val nestedImg = presData?.obj("image") ?: payload?.obj("image") ?: presData?.obj("media") ?: presData?.obj("file")
+    if (nestedImg != null) {
+      extractBase64DataUri(nestedImg)?.let { return it }
+      val nestedUrl = nestedImg.str("url", "image_url", "uri", "src", "file_path", "path", "download_url")
+      if (!nestedUrl.isNullOrBlank()) {
+        return normalizeUrl(nestedUrl)
+      }
     }
 
-    // 3. Resources or attachments array
+    // 3. Content / parts / items arrays (e.g. [{"type":"image","image_url":{"url":...}}] or inline_data)
+    val contentBlocks = payload?.arr("content") ?: payload?.arr("items") ?: payload?.arr("parts")
+    if (contentBlocks != null) {
+      for (blockEl in contentBlocks) {
+        val block = blockEl as? JsonObject ?: continue
+        extractBase64DataUri(block)?.let { return it }
+        val blockType = block.str("type", "kind") ?: ""
+        val imgObj = block.obj("image_url") ?: block.obj("image") ?: block.obj("inline_data")
+        if (imgObj != null) {
+          extractBase64DataUri(imgObj)?.let { return it }
+          val u = imgObj.str("url", "uri", "src", "path", "file_path")
+          if (!u.isNullOrBlank()) return normalizeUrl(u)
+        }
+        if (blockType.contains("image", ignoreCase = true) || blockType == "media" || blockType == "file") {
+          val u = block.str("url", "image_url", "uri", "src", "path", "file_path", "download_url")
+          if (!u.isNullOrBlank()) return normalizeUrl(u)
+        }
+      }
+    }
+
+    // 4. Resources or attachments array
     val resources =
       payload?.arr("resources")
         ?: ev.arr("resources")
         ?: payload?.arr("attachments")
         ?: ev.arr("attachments")
+        ?: payload?.arr("files")
+        ?: presData?.arr("resources")
+        ?: presData?.arr("files")
     if (resources != null) {
       for (rEl in resources) {
         val r = rEl as? JsonObject ?: continue
-        val u = r.str("url", "uri", "download_url", "image_url", "src") ?: continue
-        val mime = r.str("mime_type", "type") ?: ""
-        val isImg = mime.startsWith("image/") ||
+        extractBase64DataUri(r)?.let { return it }
+        val u = r.str("url", "uri", "download_url", "image_url", "src", "file_path", "path", "vm_path") ?: continue
+        val mime = r.str("mime_type", "type", "content_type") ?: ""
+        val isImg = mime.startsWith("image/", ignoreCase = true) ||
           u.contains(".png", ignoreCase = true) ||
           u.contains(".jpg", ignoreCase = true) ||
           u.contains(".jpeg", ignoreCase = true) ||
           u.contains(".webp", ignoreCase = true) ||
           u.contains("fbcdn.net", ignoreCase = true) ||
-          u.contains("metaaiusercontent.com", ignoreCase = true)
+          u.contains("metaaiusercontent.com", ignoreCase = true) ||
+          u.contains("fileserver-read", ignoreCase = true) ||
+          u.contains("image-proxy", ignoreCase = true)
         if (isImg) {
           return normalizeUrl(u)
         }
@@ -362,29 +436,33 @@ object MuseJsonParsers {
       if (payload?.str("kind") == "image" || ev.str("event_name") == "delta.presentation") {
         for (rEl in resources) {
           val r = rEl as? JsonObject ?: continue
-          val u = r.str("url", "uri", "download_url")
+          val u = r.str("url", "uri", "download_url", "file_path", "path", "vm_path")
           if (!u.isNullOrBlank()) return normalizeUrl(u)
         }
       }
     }
 
-    // 4. Markdown image syntax in text: ![alt](url)
-    val mdMatch = Regex("""!\[.*?\]\((https?://[^\s\)]+)\)""").find(rawText)
+    // 5. Markdown image syntax in text: ![alt](url) or data URI
+    val mdMatch = Regex("""!\[.*?\]\(((?:https?://|data:image/|/api/)[^\s\)]+)\)""").find(rawText)
     if (mdMatch != null) {
-      return mdMatch.groupValues[1]
+      return normalizeUrl(mdMatch.groupValues[1])
     }
 
-    // 5. Raw URL matching known image hosts or extensions
+    // 6. Raw URL matching known image hosts or extensions or fileserver-read
     val urlMatch = Regex("""(https?://[^\s"'<>]+\.(?:png|jpg|jpeg|webp|gif)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE).find(rawText)
     if (urlMatch != null) {
       return urlMatch.groupValues[1]
+    }
+    val fileserverMatch = Regex("""((?:https?://muse\.ai)?/api/(?:session/fileserver-read|image-proxy)\?[^\s"'<>]+)""", RegexOption.IGNORE_CASE).find(rawText)
+    if (fileserverMatch != null) {
+      return normalizeUrl(fileserverMatch.groupValues[1])
     }
     val metaAiCdnMatch = Regex("""(https?://[^\s"'<>]*(?:fbcdn\.net|metaaiusercontent\.com)[^\s"'<>]*)""", RegexOption.IGNORE_CASE).find(rawText)
     if (metaAiCdnMatch != null) {
       return metaAiCdnMatch.groupValues[1]
     }
 
-    // 6. Deep search inside payload for any URL if kind is image
+    // 7. Deep search inside payload for any URL, data URI, base64, or image path if kind is image
     if (payload != null && (payload.str("kind") == "image" || ev.str("event_name") == "delta.presentation")) {
       val found = findImageUrlRecursively(payload)
       if (found != null) return normalizeUrl(found)
@@ -393,7 +471,31 @@ object MuseJsonParsers {
     return null
   }
 
+  private fun extractBase64DataUri(obj: JsonObject?): String? {
+    if (obj == null) return null
+    val dataUrl = obj.str("data_url", "dataUri", "url", "image_url", "src", "uri")
+    if (!dataUrl.isNullOrBlank() && dataUrl.startsWith("data:image/", ignoreCase = true)) {
+      return dataUrl
+    }
+    val b64 = obj.str("b64_json", "image_base64", "base64", "image_data")
+      ?: obj.str("data")?.takeIf { it.length > 64 && !it.startsWith("{") && !it.startsWith("http") && !it.startsWith("/") }
+    if (!b64.isNullOrBlank()) {
+      val mime = obj.str("mime_type", "media_type", "content_type") ?: "image/png"
+      return "data:$mime;base64,$b64"
+    }
+    val inlineData = obj.obj("inline_data") ?: obj.obj("inlineData")
+    if (inlineData != null) {
+      val inlineB64 = inlineData.str("data")
+      if (!inlineB64.isNullOrBlank()) {
+        val mime = inlineData.str("mime_type", "mimeType") ?: "image/png"
+        return "data:$mime;base64,$inlineB64"
+      }
+    }
+    return null
+  }
+
   private fun findImageUrlRecursively(obj: JsonObject): String? {
+    extractBase64DataUri(obj)?.let { return it }
     for ((key, value) in obj.entries) {
       when (value) {
         is JsonObject -> {
@@ -414,9 +516,20 @@ object MuseJsonParsers {
               key.contains("url", ignoreCase = true) ||
               key.contains("image", ignoreCase = true) ||
               key.contains("src", ignoreCase = true) ||
-              key.contains("uri", ignoreCase = true)
+              key.contains("uri", ignoreCase = true) ||
+              key.contains("path", ignoreCase = true)
             )) {
-            if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/api/") || s.startsWith("/media/")) {
+            if (
+              s.startsWith("http://") ||
+              s.startsWith("https://") ||
+              s.startsWith("data:image/") ||
+              s.startsWith("/api/") ||
+              s.startsWith("/media/") ||
+              s.endsWith(".png", ignoreCase = true) ||
+              s.endsWith(".jpg", ignoreCase = true) ||
+              s.endsWith(".jpeg", ignoreCase = true) ||
+              s.endsWith(".webp", ignoreCase = true)
+            ) {
               return s
             }
           }
@@ -429,9 +542,12 @@ object MuseJsonParsers {
   private fun normalizeUrl(url: String): String {
     val trimmed = stripIsolates(url)
     return when {
+      trimmed.startsWith("data:", ignoreCase = true) -> trimmed
+      trimmed.startsWith("noise-vm://", ignoreCase = true) -> trimmed
+      trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
       trimmed.startsWith("//") -> "https:$trimmed"
-      trimmed.startsWith("/") -> "https://muse.ai$trimmed"
-      else -> trimmed
+      trimmed.startsWith("/api/") || trimmed.startsWith("/media/") || trimmed.startsWith("/images/") -> "https://muse.ai$trimmed"
+      else -> "noise-vm://fileserver-read?path=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
     }
   }
 
@@ -699,4 +815,97 @@ object MuseJsonParsers {
       )
     }
   }
+
+  fun parseInviteInfo(obj: JsonObject, isRevealed: Boolean = false): InviteInfo =
+    InviteInfo(
+      inviteState = obj.str("invite_state", "state") ?: "ELIGIBLE",
+      showGift = obj.bool("show_gift") ?: true,
+      title = obj.str("title") ?: "Invite friends and get additional usage",
+      subtitle =
+        obj.str("subtitle")
+          ?: "Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.",
+      hasRedeemedInviteCode = obj.bool("has_redeemed_invite_code") ?: false,
+      code = obj.str("code", "invite_code") ?: "",
+      inviteLink = obj.str("invite_link", "inviteLink") ?: "https://muse.ai/join",
+      maxUses = obj.intVal("max_uses", "maxUses") ?: 30,
+      useCount = obj.intVal("use_count", "useCount") ?: 0,
+      usesRemaining = obj.intVal("uses_remaining", "usesRemaining") ?: 30,
+      isRevealed = isRevealed || (obj.bool("is_revealed", "isRevealed") == true),
+      giftVideoUrl = obj.str("gift_video", "giftVideo") ?: "",
+    )
+
+  fun extractTextPayload(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      val el = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(trimmed) }.getOrNull()
+      if (el is JsonObject) {
+        val inner = el.obj("result") ?: el
+        return stripIsolates(
+          inner.str("content", "text", "markdown", "soul", "memory", "body", "data") ?: trimmed
+        )
+      }
+    }
+    return stripIsolates(trimmed)
+  }
+
+  fun extractMemoryEntries(raw: String): List<String> {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return emptyList()
+    val el = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(trimmed) }.getOrNull()
+      ?: return emptyList()
+    val arr =
+      when (el) {
+        is JsonArray -> el
+        is JsonObject -> {
+          val inner = el.obj("result") ?: el
+          inner.arr("entries") ?: inner.arr("memories") ?: inner.arr("items") ?: inner.arr("facts")
+        }
+        else -> null
+      } ?: return emptyList()
+    return arr.mapNotNull { item ->
+      when (item) {
+        is JsonObject -> item.str("content", "text", "summary", "memory", "fact")?.let(::stripIsolates)
+        else -> runCatching { item.jsonPrimitive.contentOrNull }.getOrNull()?.let(::stripIsolates)
+      }
+    }
+  }
+
+  fun parseAvatarPresentationEnabled(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return true
+    val el = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(trimmed) }.getOrNull()
+      ?: return true
+    val obj = el as? JsonObject ?: return true
+    val result = obj.obj("result")
+    val dataVal =
+      result?.get("data")?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() }
+        ?: obj.bool("data", "enabled")
+    return dataVal ?: true
+  }
+
+  fun buildVoiceWakeResumePayload(
+    vmId: String,
+    connectAttemptId: String,
+    retryCount: Int = 0,
+    wakeTrigger: String = "resume",
+  ): String {
+    fun escape(value: String): String =
+      buildString {
+        append('"')
+        for (c in value) {
+          when (c) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> append(c)
+          }
+        }
+        append('"')
+      }
+    return """{"vm_id":${escape(vmId)},"retry_count":$retryCount,"connect_attempt_id":${escape(connectAttemptId)},"wake_trigger":${escape(wakeTrigger)}}"""
+  }
 }
+
