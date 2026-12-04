@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -74,9 +75,7 @@ class MainActivity : ComponentActivity() {
     enableEdgeToEdge()
 
     setContent {
-      MuseAuthTheme {
-        MuseAuthApp()
-      }
+      MuseAuthApp()
     }
   }
 }
@@ -141,7 +140,15 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
     }
   }
 
-  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+  val isDarkTheme =
+    when (workspaceState.appearanceMode) {
+      0 -> false
+      1 -> true
+      else -> isSystemInDarkTheme()
+    }
+
+  MuseAuthTheme(darkTheme = isDarkTheme) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val isExpanded = maxWidth >= 840.dp
 
     if (!isExpanded && pagerState.currentPage == 1) {
@@ -319,5 +326,6 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
         }
       }
     }
+  }
   }
 }

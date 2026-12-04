@@ -58,7 +58,7 @@ class HatchBootstrap(
 
   suspend fun bootstrap(wakeFirst: Boolean = true): HatchVmBootstrap =
     withContext(Dispatchers.IO) {
-      val accessToken = fetchAccessToken()
+      val accessToken = fetchAccessTokenOrThrowIfWaitlisted()
 
       // 1. Try GET /api/session first (cleanest official route)
       var vmId: String? = null
@@ -173,7 +173,11 @@ class HatchBootstrap(
   ): Boolean =
     withContext(Dispatchers.IO) {
       val bodyJson =
-        """{"vm_id":${quoteJson(vmId)},"retry_count":$retryCount,"connect_attempt_id":${quoteJson(UUID.randomUUID().toString())},"wake_trigger":${quoteJson(wakeTrigger)},"open_id":${quoteJson(UUID.randomUUID().toString())},"away_ms":0}"""
+        if (wakeTrigger == "resume") {
+          """{"vm_id":${quoteJson(vmId)},"retry_count":$retryCount,"connect_attempt_id":${quoteJson(UUID.randomUUID().toString())},"wake_trigger":"resume"}"""
+        } else {
+          """{"vm_id":${quoteJson(vmId)},"retry_count":$retryCount,"connect_attempt_id":${quoteJson(UUID.randomUUID().toString())},"wake_trigger":${quoteJson(wakeTrigger)},"open_id":${quoteJson(UUID.randomUUID().toString())},"away_ms":0}"""
+        }
       val builder =
         Request.Builder()
           .url("$BASE_MUSE_URL/api/hatch/vm/wake")
@@ -220,7 +224,7 @@ class HatchBootstrap(
     }
   }
 
-  private fun fetchAccessToken(): String? {
+  private fun fetchAccessTokenOrThrowIfWaitlisted(): String? {
     runCatching {
       val saveReq = Request.Builder()
         .url("$BASE_MUSE_URL/api/auth/save-account")
@@ -234,18 +238,32 @@ class HatchBootstrap(
         .url("$BASE_MUSE_URL/api/auth/check")
         .post(ByteArray(0).toRequestBody(null, 0, 0))
         .build()
-    return runCatching {
-      client.newCall(req).execute().use { resp ->
-        val raw = resp.body?.string().orEmpty()
-        if (!resp.isSuccessful) return@use null
-        val obj = json.parseToJsonElement(raw).jsonObject
-        authRepository.saveAuthCheckIdentity(
-          viewerId = obj.str("viewer_id"),
-          sessionBindingId = obj.str("session_binding_id"),
-        )
-        obj.str("access_token")
-      }
-    }.getOrNull()
+    var admissionDenied = false
+    val token =
+      runCatching {
+        client.newCall(req).execute().use { resp ->
+          val raw = resp.body?.string().orEmpty()
+          if (resp.code == 403 && (raw.contains("hatchAdmissionInvalidated") || raw.contains("activation"))) {
+            admissionDenied = true
+            return@use null
+          }
+          if (!resp.isSuccessful) return@use null
+          val obj = json.parseToJsonElement(raw).jsonObject
+          authRepository.saveAuthCheckIdentity(
+            viewerId = obj.str("viewer_id"),
+            sessionBindingId = obj.str("session_binding_id"),
+          )
+          obj.str("access_token")
+        }
+      }.getOrNull()
+
+    if (admissionDenied) {
+      throw HatchBootstrapException(
+        "Muse admission requires activation or US/CA region (HTTP 403). Redeem an invite code or check VPN.",
+        isGeoGatedOrWaitlist = true,
+      )
+    }
+    return token
   }
 
   private fun getSessionJson(): JsonObject? {

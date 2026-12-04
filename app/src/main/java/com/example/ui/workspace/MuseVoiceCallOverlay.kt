@@ -173,7 +173,9 @@ fun syncCookiesToWebView(cookies: List<StoredCookie>) {
       !cleanDomain.equals("muse.ai", ignoreCase = true) &&
         !cleanDomain.endsWith(".muse.ai", ignoreCase = true) &&
         !cleanDomain.endsWith("meta.com", ignoreCase = true) &&
-        !cleanDomain.endsWith("metaaivm.com", ignoreCase = true)
+        !cleanDomain.endsWith("metaaivm.com", ignoreCase = true) &&
+        !cleanDomain.endsWith("facebook.com", ignoreCase = true) &&
+        !cleanDomain.endsWith("instagram.com", ignoreCase = true)
     ) {
       continue
     }

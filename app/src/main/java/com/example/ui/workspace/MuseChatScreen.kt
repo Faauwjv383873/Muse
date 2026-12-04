@@ -124,6 +124,7 @@ fun MuseChatScreen(
   onEndVoiceCall: () -> Unit,
   onToggleVoiceMute: () -> Unit,
   onToggleVoiceSpeaker: () -> Unit,
+  onOpenRedeemDialog: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -218,6 +219,7 @@ fun MuseChatScreen(
       VmStatusBanner(
         uiState = uiState,
         onReconnect = onReconnectVm,
+        onOpenRedeemDialog = onOpenRedeemDialog,
         onOpenInspector = onOpenInspector,
         onDismissError = onDismissError,
       )
@@ -732,6 +734,7 @@ private fun StreamingAssistantRow(
 private fun VmStatusBanner(
   uiState: MuseWorkspaceUiState,
   onReconnect: () -> Unit,
+  onOpenRedeemDialog: () -> Unit,
   onOpenInspector: () -> Unit,
   onDismissError: () -> Unit,
 ) {
@@ -777,6 +780,15 @@ private fun VmStatusBanner(
         )
       }
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (uiState.vmPhase == VmConnectionPhase.GEO_GATED) {
+          Button(
+            onClick = onOpenRedeemDialog,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.testTag("banner_redeem_invite_button"),
+          ) {
+            Text("Redeem Invite Code", style = MaterialTheme.typography.labelMedium)
+          }
+        }
         if (uiState.vmPhase != VmConnectionPhase.CONNECTING && uiState.vmPhase != VmConnectionPhase.WAKING) {
           Button(
             onClick = onReconnect,

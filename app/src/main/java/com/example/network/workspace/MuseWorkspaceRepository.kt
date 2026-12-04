@@ -629,7 +629,7 @@ class MuseWorkspaceRepository(
 
       val agentName =
         idObj?.strAny("agent_name", "muse_name", "assistant_name", "display_name")
-          ?: "Max"
+          ?: "Muse"
       val userDisplayName =
         idObj?.strAny("user_name", "full_name", "name") ?: ""
       val userHandle =
@@ -810,6 +810,7 @@ class MuseWorkspaceRepository(
         .post("""[{"includeAgreement":true}]""".toRequestBody("text/plain;charset=UTF-8".toMediaType()))
         .header("Content-Type", "text/plain;charset=UTF-8")
         .header("next-action", "406cd44441421b58cea8309747129141947de9f499")
+        .header("Origin", "https://muse.ai")
         .header("Referer", "https://muse.ai/settings")
         .build()
     try {
@@ -817,8 +818,8 @@ class MuseWorkspaceRepository(
         val raw = resp.body?.string().orEmpty()
         if (!resp.isSuccessful || raw.isBlank()) return@use null
 
-        val subType = Regex(""""subscriptionType"\s*:\s*"([^"]+)"""").find(raw)?.groupValues?.get(1) ?: "FREE"
-        val tier = Regex(""""tierId"\s*:\s*"([^"]+)"""").find(raw)?.groupValues?.get(1) ?: "hatch_free"
+        val subType = Regex(""""subscriptionType"\s*:\s*"([^"]+)"""").find(raw)?.groupValues?.get(1) ?: ""
+        val tier = Regex(""""tierId"\s*:\s*"([^"]+)"""").find(raw)?.groupValues?.get(1) ?: ""
         val pct = Regex(""""percentUsed"\s*:\s*([0-9]+)""").find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val subTitle = Regex(""""statusSubtitle"\s*:\s*"([^"]+)"""").find(raw)?.groupValues?.get(1) ?: ""
         val topBalance = Regex(""""topupBalance"\s*:\s*([0-9]+)""").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
@@ -840,6 +841,23 @@ class MuseWorkspaceRepository(
     } catch (_: Throwable) {
       null
     }
+  }
+
+  suspend fun fetchSettingsMeta(): String? = withContext(Dispatchers.IO) {
+    val req =
+      Request.Builder()
+        .url("https://muse.ai")
+        .post("""["settings"]""".toRequestBody("text/plain;charset=UTF-8".toMediaType()))
+        .header("Content-Type", "text/plain;charset=UTF-8")
+        .header("next-action", "40402f14adc13b21a3ba939cfa3ca3cbaa55192980")
+        .header("Origin", "https://muse.ai")
+        .header("Referer", "https://muse.ai/settings")
+        .build()
+    runCatching {
+      authRepository.httpClient.newCall(req).execute().use { resp ->
+        resp.body?.string()?.takeIf { resp.isSuccessful && it.isNotBlank() }
+      }
+    }.getOrNull()
   }
 
   suspend fun loadThreadRsc(threadId: String): String? = withContext(Dispatchers.IO) {

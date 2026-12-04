@@ -77,6 +77,7 @@ data class MuseWorkspaceUiState(
   val isRedeemingCode: Boolean = false,
   val redeemResult: RedeemCodeResult? = null,
   val showRedeemDialog: Boolean = false,
+  val appearanceMode: Int = 2, // 0: Light, 1: Dark, 2: System
   val voiceCall: VoiceCallUiState = VoiceCallUiState(),
   val workspaceError: String? = null,
   val snackMessage: String? = null,
@@ -136,6 +137,7 @@ class MuseWorkspaceViewModel(
             )
           }
           startIncomingChatObserver()
+          launch { authRepository.postFalcoEvent("hatch_vm_connected", """{"vm_id":"$vmId"}""") }
           refreshInitialWorkspaceData()
         } catch (e: HatchBootstrapException) {
           _uiState.update {
@@ -851,14 +853,20 @@ class MuseWorkspaceViewModel(
     viewModelScope.launch { loadOverviewInternal() }
   }
 
+  fun setAppearanceMode(mode: Int) {
+    _uiState.update { it.copy(appearanceMode = mode.coerceIn(0, 2)) }
+  }
+
   private suspend fun loadOverviewInternal() {
     _uiState.update { it.copy(isLoadingOverview = true) }
     try {
       coroutineScope {
         val overviewDef = async { repo.fetchAccountOverview() }
         val stripeKeyDef = async { runCatching { repo.fetchStripePublishableKey() }.getOrNull() }
+        val settingsMetaDef = async { runCatching { repo.fetchSettingsMeta() }.getOrNull() }
         val overview = overviewDef.await()
         val stripeKey = stripeKeyDef.await()
+        settingsMetaDef.await()
         _uiState.update {
           it.copy(
             overview = overview,

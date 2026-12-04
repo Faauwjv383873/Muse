@@ -582,9 +582,17 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
           async { repository.wakeVm() },
         ).awaitAll()
 
+      val authCheckResult = results.firstOrNull { it.label == "Auth Check" }
+      val isWaitlistedOrBlocked =
+        authCheckResult != null &&
+          (authCheckResult.statusCode == 403 ||
+            authCheckResult.rawBody?.contains("hatchAdmissionInvalidated", ignoreCase = true) == true ||
+            authCheckResult.rawBody?.contains("activation", ignoreCase = true) == true)
+
       _uiState.update {
         it.copy(
           postLoginResults = results,
+          isAccessWaitlist = isWaitlistedOrBlocked || it.isAccessWaitlist,
           csrfToken = repository.resolveActiveCsrfToken() ?: it.csrfToken,
         )
       }

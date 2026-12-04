@@ -135,16 +135,16 @@ data class ChannelStatusItem(
 )
 
 data class InviteInfo(
-  val inviteState: String = "ELIGIBLE",
-  val showGift: Boolean = true,
-  val title: String = "Invite friends and get additional usage",
-  val subtitle: String = "Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.",
+  val inviteState: String = "",
+  val showGift: Boolean = false,
+  val title: String = "",
+  val subtitle: String = "",
   val hasRedeemedInviteCode: Boolean = false,
   val code: String = "",
   val inviteLink: String = "https://muse.ai/join",
-  val maxUses: Int = 30,
+  val maxUses: Int = 0,
   val useCount: Int = 0,
-  val usesRemaining: Int = 30,
+  val usesRemaining: Int = 0,
   val isRevealed: Boolean = false,
   val giftVideoUrl: String = "",
 )
@@ -163,8 +163,8 @@ data class RedeemCodeResult(
 )
 
 data class TokenUsageInfo(
-  val subscriptionType: String = "FREE",
-  val tierId: String = "hatch_free",
+  val subscriptionType: String = "",
+  val tierId: String = "",
   val percentUsed: Int = 0,
   val statusSubtitle: String = "",
   val topupBalance: Long = 0L,
@@ -818,18 +818,16 @@ object MuseJsonParsers {
 
   fun parseInviteInfo(obj: JsonObject, isRevealed: Boolean = false): InviteInfo =
     InviteInfo(
-      inviteState = obj.str("invite_state", "state") ?: "ELIGIBLE",
-      showGift = obj.bool("show_gift") ?: true,
-      title = obj.str("title") ?: "Invite friends and get additional usage",
-      subtitle =
-        obj.str("subtitle")
-          ?: "Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.",
+      inviteState = obj.str("invite_state", "state") ?: "",
+      showGift = obj.bool("show_gift") ?: false,
+      title = obj.str("title") ?: "",
+      subtitle = obj.str("subtitle") ?: "",
       hasRedeemedInviteCode = obj.bool("has_redeemed_invite_code") ?: false,
       code = obj.str("code", "invite_code") ?: "",
       inviteLink = obj.str("invite_link", "inviteLink") ?: "https://muse.ai/join",
-      maxUses = obj.intVal("max_uses", "maxUses") ?: 30,
+      maxUses = obj.intVal("max_uses", "maxUses") ?: 0,
       useCount = obj.intVal("use_count", "useCount") ?: 0,
-      usesRemaining = obj.intVal("uses_remaining", "usesRemaining") ?: 30,
+      usesRemaining = obj.intVal("uses_remaining", "usesRemaining") ?: 0,
       isRevealed = isRevealed || (obj.bool("is_revealed", "isRevealed") == true),
       giftVideoUrl = obj.str("gift_video", "giftVideo") ?: "",
     )

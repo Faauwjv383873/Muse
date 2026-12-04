@@ -76,7 +76,7 @@ class MuseAuthRepository(context: Context) {
         val isAuthApi = path.startsWith("/api/auth/")
         if (isAuthApi && !path.endsWith("/caa-events")) {
           builder.header("x-hatch-waterfall-id", waterfallId)
-          if (!path.endsWith("/restart") && !path.endsWith("/save-account") && !path.endsWith("/check")) {
+          if (path.startsWith("/api/auth/native/")) {
             builder.header("x-hatch-caa-reg-entry-point", ENTRY_POINT)
           }
           val csrf = resolveActiveCsrfToken()
@@ -827,7 +827,7 @@ class MuseAuthRepository(context: Context) {
       label = "Stateful Sharing",
       method = "POST",
       url = "$BASE_MUSE_URL/api/hatch/stateful-sharing",
-      jsonBody = "{}",
+      jsonBody = """{"enabled":false}""",
     )
 
   suspend fun wakeVm(): PostLoginCallResult =
@@ -918,6 +918,26 @@ class MuseAuthRepository(context: Context) {
       }
     }
   }
+
+  suspend fun postFalcoEvent(eventName: String, payloadJson: String = "{}") =
+    withContext(Dispatchers.IO) {
+      val url = "$BASE_MUSE_URL/api/falco"
+      val tsMs = System.currentTimeMillis()
+      val body =
+        """{"app_id":"hatch-web","events":[{"name":"$eventName","time":$tsMs,"data":$payloadJson}]}"""
+      val request =
+        Request.Builder()
+          .url(url)
+          .post(body.toRequestBody(jsonMediaType))
+          .header("Content-Type", "application/json")
+          .header("Referer", lastPostAuthReferer)
+          .build()
+      runCatching {
+        client.newCall(request).execute().use { response ->
+          response.body?.string()
+        }
+      }
+    }
 
   private suspend fun executePostLoginEndpoint(
     label: String,

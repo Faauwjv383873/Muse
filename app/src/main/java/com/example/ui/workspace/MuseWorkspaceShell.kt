@@ -156,6 +156,15 @@ fun MuseWorkspaceShell(
     }
   }
 
+  if (workspaceState.showRedeemDialog) {
+    RedeemReferralCodeDialog(
+      workspaceState = workspaceState,
+      onCloseRedeemDialog = workspaceViewModel::closeRedeemDialog,
+      onRedeemCode = workspaceViewModel::redeemReferralCode,
+      onRevealInviteCode = workspaceViewModel::revealMyInviteCode,
+    )
+  }
+
   if (showNewChatDialog) {
     AlertDialog(
       onDismissRequest = { showNewChatDialog = false },
@@ -614,6 +623,7 @@ fun MuseWorkspaceShell(
               onEndVoiceCall = workspaceViewModel::endLiveVoiceCall,
               onToggleVoiceMute = workspaceViewModel::toggleVoiceMicMuted,
               onToggleVoiceSpeaker = workspaceViewModel::toggleVoiceSpeaker,
+              onOpenRedeemDialog = workspaceViewModel::openRedeemDialog,
             )
           }
           MuseNavTab.FEED -> {
@@ -670,9 +680,9 @@ fun MuseWorkspaceShell(
               onOpenSessionInspector = { workspaceViewModel.selectTab(MuseNavTab.SESSION_INSPECTOR) },
               onOpenApiInspector = onOpenInspector,
               onOpenRedeemDialog = workspaceViewModel::openRedeemDialog,
-              onCloseRedeemDialog = workspaceViewModel::closeRedeemDialog,
-              onRedeemCode = workspaceViewModel::redeemReferralCode,
               onRevealInviteCode = workspaceViewModel::revealMyInviteCode,
+              onAppearanceModeChange = workspaceViewModel::setAppearanceMode,
+              onStartVoiceCall = startOrToggleVoiceCall,
               onSignOut = {
                 workspaceViewModel.resetAndDisconnect()
                 onSignOut()

@@ -159,6 +159,20 @@ class MuseAuthUnitTest {
 
   @Test
   fun `parses invite eligibility, referral code reveal, and 1 billion token balance correctly`() {
+    val emptyInvite = com.example.network.workspace.InviteInfo()
+    assertEquals("", emptyInvite.inviteState)
+    assertEquals(0, emptyInvite.maxUses)
+    assertFalse(emptyInvite.showGift)
+
+    val emptyUsage = com.example.network.workspace.TokenUsageInfo()
+    assertEquals("", emptyUsage.subscriptionType)
+    assertEquals("", emptyUsage.tierId)
+    assertEquals(0L, emptyUsage.topupTotal)
+
+    val emptyParsedInvite = MuseJsonParsers.parseInviteInfo(kotlinx.serialization.json.JsonObject(emptyMap()))
+    assertEquals("", emptyParsedInvite.inviteState)
+    assertEquals(0, emptyParsedInvite.maxUses)
+
     val inviteJson =
       """{"invite_state":"ELIGIBLE","show_gift":true,"title":"Invite friends and get additional usage","subtitle":"Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining.","has_redeemed_invite_code":false,"code":"0U15UJ","invite_link":"https://muse.ai/join?code=0U15UJ","max_uses":30,"use_count":1,"uses_remaining":29,"gift_video":"https://cdn.example/gift.mp4"}"""
     val inviteObj = json.parseToJsonElement(inviteJson).jsonObject
