@@ -75,6 +75,12 @@ import com.example.network.workspace.VmConnectionPhase
 import com.example.network.workspace.VoiceCallPhase
 import com.example.ui.AuthUiState
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.tempmail.TempMailScreen
+import com.example.ui.tempmail.TempMailUiState
+import com.example.ui.tempmail.TempMailViewModel
+import com.example.network.autorefer.AutoReferUiState
+import com.example.ui.autorefer.AutoReferScreen
+import com.example.ui.autorefer.AutoReferViewModel
 import com.example.ui.theme.LocalMuseExtendedColors
 import kotlinx.coroutines.launch
 
@@ -82,9 +88,13 @@ import kotlinx.coroutines.launch
 fun MuseWorkspaceShell(
   authState: AuthUiState,
   workspaceState: MuseWorkspaceUiState,
+  tempMailState: TempMailUiState,
+  autoReferState: AutoReferUiState? = null,
+  autoReferViewModel: AutoReferViewModel? = null,
   cookies: List<StoredCookie>,
   showInspectorShortcut: Boolean,
   workspaceViewModel: MuseWorkspaceViewModel,
+  tempMailViewModel: TempMailViewModel,
   onRefreshPostLogin: () -> Unit,
   onSignOut: () -> Unit,
   onOpenInspector: () -> Unit,
@@ -505,6 +515,8 @@ fun MuseWorkspaceShell(
                         MuseNavTab.GOALS -> stringResource(R.string.tab_goals)
                         MuseNavTab.SPACES -> stringResource(R.string.tab_library)
                         MuseNavTab.TASKS -> stringResource(R.string.tab_tasks_activity)
+                        MuseNavTab.TEMP_MAIL -> stringResource(R.string.tab_temp_mail)
+                        MuseNavTab.AUTO_REFER -> "Auto Refer (অটো রেফার)"
                         MuseNavTab.SETTINGS -> stringResource(R.string.tab_settings)
                         MuseNavTab.SESSION_INSPECTOR -> stringResource(R.string.tab_session_inspector)
                       },
@@ -670,6 +682,45 @@ fun MuseWorkspaceShell(
               onRunTask = workspaceViewModel::runTaskNow,
             )
           }
+          MuseNavTab.TEMP_MAIL -> {
+            TempMailScreen(
+              uiState = tempMailState,
+              isCurrentDestination = true,
+              onSetScreenActive = tempMailViewModel::setScreenActive,
+              onToggleAutoPolling = tempMailViewModel::setAutoPollingEnabled,
+              onRefreshNow = tempMailViewModel::refreshActiveInbox,
+              onOpenCreateModal = tempMailViewModel::openCreateModal,
+              onCloseCreateModal = tempMailViewModel::closeCreateModal,
+              onCreateRandom = tempMailViewModel::createRandomEmail,
+              onCreateDomain = tempMailViewModel::createDomainEmail,
+              onCreatePopular = tempMailViewModel::createPopularGmailEmail,
+              onRefreshDomains = tempMailViewModel::loadDomains,
+              onOpenSwitchModal = tempMailViewModel::openSwitchModal,
+              onCloseSwitchModal = tempMailViewModel::closeSwitchModal,
+              onSetSwitchFilter = tempMailViewModel::setSwitchFilter,
+              onSwitchAccount = tempMailViewModel::switchAccount,
+              onDeleteAccount = tempMailViewModel::deleteAccount,
+              onOpenMessage = tempMailViewModel::openMessage,
+              onCloseMessage = tempMailViewModel::closeMessageDetail,
+              onDismissError = tempMailViewModel::clearError,
+              onClearSnack = tempMailViewModel::clearSnackMessage,
+            )
+          }
+          MuseNavTab.AUTO_REFER -> {
+            if (autoReferViewModel != null && autoReferState != null) {
+              AutoReferScreen(
+                uiState = autoReferState,
+                onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
+                onTargetCountChange = autoReferViewModel::onTargetCountChanged,
+                onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
+                onStartAutoRefer = autoReferViewModel::startAutoRefer,
+                onStopAutoRefer = autoReferViewModel::stopAutoRefer,
+                onClearLogs = autoReferViewModel::clearLogs,
+                onDismissError = autoReferViewModel::dismissError,
+              )
+            }
+          }
           MuseNavTab.SETTINGS -> {
             MuseSettingsScreen(
               authState = authState,
@@ -683,6 +734,7 @@ fun MuseWorkspaceShell(
               onRevealInviteCode = workspaceViewModel::revealMyInviteCode,
               onAppearanceModeChange = workspaceViewModel::setAppearanceMode,
               onStartVoiceCall = startOrToggleVoiceCall,
+              onOpenAutoRefer = { workspaceViewModel.selectTab(MuseNavTab.AUTO_REFER) },
               onSignOut = {
                 workspaceViewModel.resetAndDisconnect()
                 onSignOut()

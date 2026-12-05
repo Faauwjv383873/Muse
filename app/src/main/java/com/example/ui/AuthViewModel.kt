@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.network.ApiCallOutcome
@@ -83,6 +84,7 @@ data class AuthUiState(
   val loadingLabel: String? = null,
   val activeError: MuseApiErrorDetail? = null,
   val hasRestoredSession: Boolean = false,
+  val showWebAuthDialog: Boolean = false,
 )
 
 class AuthViewModel(application: Application) : AndroidViewModel(application) {
@@ -382,13 +384,26 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         _navEvents.tryEmit(AuthNavEvent.ToAccountSelection)
       }
       data.registrationState == "completion_required" -> {
+        val emailParts =
+          _uiState.value.email
+            .substringBefore('@')
+            .replace(Regex("[^a-zA-Z]"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+        val defaultFirst = emailParts.firstOrNull()?.replaceFirstChar { it.uppercase() }?.ifBlank { "Alex" } ?: "Alex"
+        val defaultLast = if (emailParts.size > 1) emailParts[1].replaceFirstChar { it.uppercase() } else "User"
+
         _uiState.update {
           it.copy(
             isLoading = false,
             loadingLabel = null,
             confirmOtpResponse = data,
             pendingTos = data.tos ?: it.pendingTos,
-            requiresName = data.requiresName ?: true,
+            requiresName = true,
+            firstName = if (it.firstName.isBlank()) defaultFirst else it.firstName,
+            lastName = if (it.lastName.isBlank()) defaultLast else it.lastName,
+            dateOfBirth = if (it.dateOfBirth.isBlank()) "2000-01-01" else it.dateOfBirth,
             maskedContact = data.maskedContact,
             activeStage = AuthStage.REGISTER_COMPLETION,
           )
@@ -425,20 +440,19 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     val last = state.lastName.trim()
     val dob = state.dateOfBirth.trim()
 
-    if (state.requiresName && (first.isEmpty() || last.isEmpty())) {
-      _uiState.update {
-        it.copy(
-          activeError =
-            MuseApiErrorDetail(
-              endpoint = "Client Validation",
-              statusCode = null,
-              statusMessage = "Name Required",
-              rawBody = "Enter your first and last name to complete sign-up.",
-            )
-        )
+    val derivedFirst =
+      if (first.isNotBlank()) first
+      else {
+        state.email
+          .substringBefore('@')
+          .replace(Regex("[^a-zA-Z]"), " ")
+          .trim()
+          .split(Regex("\\s+"))
+          .firstOrNull()
+          ?.replaceFirstChar { it.uppercase() }
+          ?.ifBlank { "Alex" } ?: "Alex"
       }
-      return
-    }
+    val derivedLast = if (last.isNotBlank()) last else "User"
 
     if (!Regex("""^\d{4}-\d{2}-\d{2}$""").matches(dob)) {
       _uiState.update {
@@ -448,7 +462,24 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
               endpoint = "Client Validation",
               statusCode = null,
               statusMessage = "Invalid Date of Birth",
-              rawBody = "Use YYYY-MM-DD format (for example: 2002-05-14).",
+              rawBody = "Use YYYY-MM-DD format (for example: 2000-01-01) or tap the calendar to select a date.",
+            )
+        )
+      }
+      return
+    }
+
+    val birthYear = dob.substringBefore("-").toIntOrNull() ?: 2000
+    val currentYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+    if (currentYear - birthYear < 18) {
+      _uiState.update {
+        it.copy(
+          activeError =
+            MuseApiErrorDetail(
+              endpoint = "Client Validation",
+              statusCode = null,
+              statusMessage = "বয়সের শর্ত (18+ Required)",
+              rawBody = "Meta & Muse-এ অ্যাকাউন্ট তৈরি করতে বয়স অবশ্যই কমপক্ষে ১৮ বছর হতে হবে। অনুগ্রহ করে ১৮+ জন্মতারিখ সিলেক্ট করুন (যেমন: 2000-01-01)।",
             )
         )
       }
@@ -471,19 +502,33 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
       when (
         val outcome =
           repository.completeRegistration(
-            firstName = first,
-            lastName = last,
+            firstName = derivedFirst,
+            lastName = derivedLast,
             dateOfBirth = dob,
             tosContentVersion = tosVersion,
             rememberDevice = state.rememberDevice,
           )
       ) {
         is ApiCallOutcome.Failure -> {
+          val isRegBlocked = outcome.error.rawBody.contains("registrationBlocked", ignoreCase = true)
+          val enhancedError =
+            if (isRegBlocked) {
+              outcome.error.copy(
+                statusMessage = "Registration Blocked (18+ or VPN Flagged)",
+                rawBody =
+                  "${outcome.error.rawBody}\n\n⚠️ Meta blocked this registration attempt. Typical reasons:\n" +
+                    "1. Age under 18 years old.\n" +
+                    "2. Active VPN or datacenter IP flagged by Meta WAF.\n\n" +
+                    "Recommendation: Ensure birth date is 18+ (e.g. 2000-01-01), disconnect or change your VPN server location, and tap 'Change Email' to restart cleanly.",
+              )
+            } else {
+              outcome.error
+            }
           _uiState.update {
             it.copy(
               isLoading = false,
               loadingLabel = null,
-              activeError = outcome.error,
+              activeError = enhancedError,
             )
           }
         }
@@ -599,7 +644,47 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun openWebAuthDialog() {
+    _uiState.update { it.copy(showWebAuthDialog = true, activeError = null) }
+  }
+
+  fun closeWebAuthDialog() {
+    _uiState.update { it.copy(showWebAuthDialog = false) }
+  }
+
+  fun onWebViewSessionCaptured() {
+    val cm = CookieManager.getInstance()
+    cm.flush()
+    cm.getCookie("https://muse.ai")?.let { raw ->
+      repository.cookieJar.importRawCookieHeader("muse.ai", raw)
+    }
+    cm.getCookie("https://auth.meta.com")?.let { raw ->
+      repository.cookieJar.importRawCookieHeader("auth.meta.com", raw)
+    }
+
+    val hasSess = !repository.cookieJar.getCookieValue("hatch_sess", "muse.ai").isNullOrBlank()
+    if (!hasSess) return
+
+    _uiState.update {
+      it.copy(
+        showWebAuthDialog = false,
+        csrfToken = repository.resolveActiveCsrfToken() ?: it.csrfToken,
+        activeStage = AuthStage.DASHBOARD,
+        isLoading = false,
+        loadingLabel = null,
+        activeError = null,
+      )
+    }
+    _navEvents.tryEmit(AuthNavEvent.ToDashboard)
+    runPostLoginPipeline()
+  }
+
   fun signOutAndReset() {
+    runCatching {
+      val cm = CookieManager.getInstance()
+      cm.removeAllCookies(null)
+      cm.flush()
+    }
     repository.clearSession()
     _uiState.value =
       AuthUiState(

@@ -431,6 +431,8 @@ class MuseWorkspaceViewModel(
       MuseNavTab.GOALS -> if (_uiState.value.goalItems.isEmpty()) loadGoals()
       MuseNavTab.SPACES -> if (_uiState.value.spaceItems.isEmpty()) loadSpaces()
       MuseNavTab.TASKS -> loadTasksAndActivity()
+      MuseNavTab.TEMP_MAIL -> Unit
+      MuseNavTab.AUTO_REFER -> Unit
       MuseNavTab.SETTINGS -> loadOverview()
       MuseNavTab.SESSION_INSPECTOR -> Unit
     }

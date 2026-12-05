@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -96,6 +97,7 @@ fun MuseSettingsScreen(
   onRevealInviteCode: () -> Unit,
   onAppearanceModeChange: (Int) -> Unit,
   onStartVoiceCall: () -> Unit,
+  onOpenAutoRefer: () -> Unit = {},
   onSignOut: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -670,6 +672,20 @@ fun MuseSettingsScreen(
                     Text("Reveal Code")
                   }
                 }
+              }
+
+              FilledTonalButton(
+                onClick = onOpenAutoRefer,
+                modifier = Modifier.fillMaxWidth().testTag("settings_open_auto_refer_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.CardGiftcard,
+                  contentDescription = null,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("অটো রেফার টুল খুলুন (Open Auto Refer)")
               }
             }
           }

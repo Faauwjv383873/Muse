@@ -1,5 +1,6 @@
 package com.example
 
+import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -13,27 +14,39 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Http
 import androidx.compose.material.icons.rounded.VerifiedUser
+import com.example.network.autorefer.AutoReferStatus
+import com.example.ui.autorefer.AutoReferScreen
+import com.example.ui.autorefer.AutoReferViewModel
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -53,6 +66,9 @@ import com.example.ui.screens.AccountSelectionScreen
 import com.example.ui.screens.EmailScreen
 import com.example.ui.screens.OtpScreen
 import com.example.ui.screens.RegisterCompletionScreen
+import com.example.ui.screens.WebAuthDialog
+import com.example.ui.tempmail.TempMailScreen
+import com.example.ui.tempmail.TempMailViewModel
 import com.example.ui.theme.MuseAuthTheme
 import com.example.ui.workspace.MuseWorkspaceShell
 import com.example.ui.workspace.MuseWorkspaceViewModel
@@ -80,11 +96,32 @@ class MainActivity : ComponentActivity() {
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
   val context = LocalContext.current
   val workspaceViewModel: MuseWorkspaceViewModel =
     viewModel(factory = remember(viewModel) { MuseWorkspaceViewModel.Factory(viewModel.authRepository) })
+  val tempMailViewModel: TempMailViewModel =
+    viewModel(
+      factory =
+        remember(viewModel, context) {
+          TempMailViewModel.Factory(
+            application = context.applicationContext as Application,
+            inspectorStore = viewModel.authRepository.inspectorStore,
+          )
+        }
+    )
+  val autoReferViewModel: AutoReferViewModel =
+    viewModel(
+      factory =
+        remember(viewModel, context) {
+          AutoReferViewModel.Factory(
+            application = context.applicationContext as Application,
+            inspectorStore = viewModel.authRepository.inspectorStore,
+          )
+        }
+    )
 
   val imageLoader =
     remember(workspaceViewModel, context) {
@@ -96,12 +133,22 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
 
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val workspaceState by workspaceViewModel.uiState.collectAsStateWithLifecycle()
+  val tempMailState by tempMailViewModel.uiState.collectAsStateWithLifecycle()
+  val autoReferState by autoReferViewModel.uiState.collectAsStateWithLifecycle()
   val cookies by viewModel.cookies.collectAsStateWithLifecycle()
   val inspectorEntries by viewModel.inspectorEntries.collectAsStateWithLifecycle()
 
+  LaunchedEffect(workspaceState.overview.inviteInfo?.code) {
+    val code = workspaceState.overview.inviteInfo?.code
+    if (!code.isNullOrBlank()) {
+      autoReferViewModel.setMyInviteCode(code)
+    }
+  }
+
   val navController = rememberNavController()
-  val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+  val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
   val coroutineScope = rememberCoroutineScope()
+  var expandedSideTab by rememberSaveable { mutableIntStateOf(0) } // 0: Inspector, 1: Temp Mail, 2: Auto Refer
 
   val errorCount = remember(inspectorEntries) { inspectorEntries.count { it.isError } }
   val isSignedInWorkspace = uiState.activeStage == AuthStage.DASHBOARD
@@ -151,7 +198,7 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val isExpanded = maxWidth >= 840.dp
 
-    if (!isExpanded && pagerState.currentPage == 1) {
+    if (!isExpanded && pagerState.currentPage != 0) {
       BackHandler {
         coroutineScope.launch { pagerState.animateScrollToPage(0) }
       }
@@ -162,7 +209,7 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
       contentWindowInsets = WindowInsets.safeDrawing,
       containerColor = MaterialTheme.colorScheme.background,
       bottomBar = {
-        if (!isExpanded && (!isSignedInWorkspace || pagerState.currentPage == 1)) {
+        if (!isExpanded && (!isSignedInWorkspace || pagerState.currentPage != 0)) {
           NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
             NavigationBarItem(
               selected = pagerState.currentPage == 0,
@@ -179,6 +226,54 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
             NavigationBarItem(
               selected = pagerState.currentPage == 1,
               onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
+              icon = {
+                BadgedBox(
+                  badge = {
+                    if (tempMailState.unreadCount > 0) {
+                      Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                        Text("${tempMailState.unreadCount}")
+                      }
+                    }
+                  }
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Email,
+                    contentDescription = stringResource(R.string.nav_temp_mail),
+                  )
+                }
+              },
+              label = { Text(stringResource(R.string.nav_temp_mail)) },
+              modifier = Modifier.testTag("tab_temp_mail"),
+            )
+            NavigationBarItem(
+              selected = pagerState.currentPage == 2,
+              onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
+              icon = {
+                BadgedBox(
+                  badge = {
+                    if (autoReferState.isRunning) {
+                      Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                        Text("•")
+                      }
+                    } else if (autoReferState.completedCount > 0) {
+                      Badge(containerColor = MaterialTheme.colorScheme.tertiary) {
+                        Text("${autoReferState.completedCount}")
+                      }
+                    }
+                  }
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.CardGiftcard,
+                    contentDescription = stringResource(R.string.nav_auto_refer),
+                  )
+                }
+              },
+              label = { Text(stringResource(R.string.nav_auto_refer)) },
+              modifier = Modifier.testTag("tab_auto_refer"),
+            )
+            NavigationBarItem(
+              selected = pagerState.currentPage == 3,
+              onClick = { coroutineScope.launch { pagerState.animateScrollToPage(3) } },
               icon = {
                 BadgedBox(
                   badge = {
@@ -209,7 +304,9 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
       Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         val openInspector: () -> Unit = {
           if (!isExpanded) {
-            coroutineScope.launch { pagerState.animateScrollToPage(1) }
+            coroutineScope.launch { pagerState.animateScrollToPage(3) }
+          } else {
+            expandedSideTab = 0
           }
         }
 
@@ -243,6 +340,7 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
                 onSendOtp = viewModel::sendOtp,
                 onDismissError = viewModel::clearError,
                 onOpenInspector = openInspector,
+                onOpenWebAuth = viewModel::openWebAuthDialog,
               )
             }
             composable<RouteOtp> {
@@ -276,15 +374,20 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
                 onBackToEmail = viewModel::returnToEmailStage,
                 onDismissError = viewModel::clearError,
                 onOpenInspector = openInspector,
+                onOpenWebAuth = viewModel::openWebAuthDialog,
               )
             }
             composable<RouteDashboard> {
               MuseWorkspaceShell(
                 authState = uiState,
                 workspaceState = workspaceState,
+                tempMailState = tempMailState,
+                autoReferState = autoReferState,
+                autoReferViewModel = autoReferViewModel,
                 cookies = cookies,
                 showInspectorShortcut = !isExpanded,
                 workspaceViewModel = workspaceViewModel,
+                tempMailViewModel = tempMailViewModel,
                 onRefreshPostLogin = viewModel::runPostLoginPipeline,
                 onSignOut = viewModel::signOutAndReset,
                 onOpenInspector = openInspector,
@@ -300,31 +403,142 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
               primaryAuthContent()
             }
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Box(modifier = Modifier.weight(0.95f).fillMaxHeight()) {
-              LiveApiInspectorPane(
-                entries = inspectorEntries,
-                onClearLogs = viewModel::clearInspectorLogs,
-              )
+            Column(modifier = Modifier.weight(0.95f).fillMaxHeight()) {
+              PrimaryTabRow(
+                selectedTabIndex = expandedSideTab,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Tab(
+                  selected = expandedSideTab == 0,
+                  onClick = { expandedSideTab = 0 },
+                  text = { Text(stringResource(R.string.nav_inspector)) },
+                )
+                Tab(
+                  selected = expandedSideTab == 1,
+                  onClick = { expandedSideTab = 1 },
+                  text = { Text(stringResource(R.string.nav_temp_mail)) },
+                )
+                Tab(
+                  selected = expandedSideTab == 2,
+                  onClick = { expandedSideTab = 2 },
+                  text = { Text(stringResource(R.string.nav_auto_refer)) },
+                )
+              }
+              Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (expandedSideTab) {
+                  0 -> {
+                    LiveApiInspectorPane(
+                      entries = inspectorEntries,
+                      onClearLogs = viewModel::clearInspectorLogs,
+                    )
+                  }
+                  1 -> {
+                    TempMailScreen(
+                      uiState = tempMailState,
+                      isCurrentDestination = isExpanded && expandedSideTab == 1,
+                      onSetScreenActive = tempMailViewModel::setScreenActive,
+                      onToggleAutoPolling = tempMailViewModel::setAutoPollingEnabled,
+                      onRefreshNow = tempMailViewModel::refreshActiveInbox,
+                      onOpenCreateModal = tempMailViewModel::openCreateModal,
+                      onCloseCreateModal = tempMailViewModel::closeCreateModal,
+                      onCreateRandom = tempMailViewModel::createRandomEmail,
+                      onCreateDomain = tempMailViewModel::createDomainEmail,
+                      onCreatePopular = tempMailViewModel::createPopularGmailEmail,
+                      onRefreshDomains = tempMailViewModel::loadDomains,
+                      onOpenSwitchModal = tempMailViewModel::openSwitchModal,
+                      onCloseSwitchModal = tempMailViewModel::closeSwitchModal,
+                      onSetSwitchFilter = tempMailViewModel::setSwitchFilter,
+                      onSwitchAccount = tempMailViewModel::switchAccount,
+                      onDeleteAccount = tempMailViewModel::deleteAccount,
+                      onOpenMessage = tempMailViewModel::openMessage,
+                      onCloseMessage = tempMailViewModel::closeMessageDetail,
+                      onDismissError = tempMailViewModel::clearError,
+                      onClearSnack = tempMailViewModel::clearSnackMessage,
+                    )
+                  }
+                  else -> {
+                    AutoReferScreen(
+                      uiState = autoReferState,
+                      onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
+                      onTargetCountChange = autoReferViewModel::onTargetCountChanged,
+                      onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                      onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
+                      onStartAutoRefer = autoReferViewModel::startAutoRefer,
+                      onStopAutoRefer = autoReferViewModel::stopAutoRefer,
+                      onClearLogs = autoReferViewModel::clearLogs,
+                      onDismissError = autoReferViewModel::dismissError,
+                    )
+                  }
+                }
+              }
             }
           }
         } else {
           HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
-            userScrollEnabled = !isSignedInWorkspace || pagerState.currentPage == 1,
+            userScrollEnabled = !isSignedInWorkspace || pagerState.currentPage != 0,
             modifier = Modifier.fillMaxSize(),
           ) { page ->
-            if (page == 0) {
-              primaryAuthContent()
-            } else {
-              LiveApiInspectorPane(
-                entries = inspectorEntries,
-                onClearLogs = viewModel::clearInspectorLogs,
-              )
+            when (page) {
+              0 -> primaryAuthContent()
+              1 -> {
+                TempMailScreen(
+                  uiState = tempMailState,
+                  isCurrentDestination = !isExpanded && pagerState.currentPage == 1,
+                  onSetScreenActive = tempMailViewModel::setScreenActive,
+                  onToggleAutoPolling = tempMailViewModel::setAutoPollingEnabled,
+                  onRefreshNow = tempMailViewModel::refreshActiveInbox,
+                  onOpenCreateModal = tempMailViewModel::openCreateModal,
+                  onCloseCreateModal = tempMailViewModel::closeCreateModal,
+                  onCreateRandom = tempMailViewModel::createRandomEmail,
+                  onCreateDomain = tempMailViewModel::createDomainEmail,
+                  onCreatePopular = tempMailViewModel::createPopularGmailEmail,
+                  onRefreshDomains = tempMailViewModel::loadDomains,
+                  onOpenSwitchModal = tempMailViewModel::openSwitchModal,
+                  onCloseSwitchModal = tempMailViewModel::closeSwitchModal,
+                  onSetSwitchFilter = tempMailViewModel::setSwitchFilter,
+                  onSwitchAccount = tempMailViewModel::switchAccount,
+                  onDeleteAccount = tempMailViewModel::deleteAccount,
+                  onOpenMessage = tempMailViewModel::openMessage,
+                  onCloseMessage = tempMailViewModel::closeMessageDetail,
+                  onDismissError = tempMailViewModel::clearError,
+                  onClearSnack = tempMailViewModel::clearSnackMessage,
+                )
+              }
+              2 -> {
+                AutoReferScreen(
+                  uiState = autoReferState,
+                  onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
+                  onTargetCountChange = autoReferViewModel::onTargetCountChanged,
+                  onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                  onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
+                  onStartAutoRefer = autoReferViewModel::startAutoRefer,
+                  onStopAutoRefer = autoReferViewModel::stopAutoRefer,
+                  onClearLogs = autoReferViewModel::clearLogs,
+                  onDismissError = autoReferViewModel::dismissError,
+                )
+              }
+              else -> {
+                LiveApiInspectorPane(
+                  entries = inspectorEntries,
+                  onClearLogs = viewModel::clearInspectorLogs,
+                )
+              }
             }
           }
         }
       }
+    }
+
+    if (uiState.showWebAuthDialog) {
+      WebAuthDialog(
+        cookies = cookies,
+        activeEmail = uiState.email.ifBlank { tempMailState.activeEmail.orEmpty() },
+        latestOtp = tempMailState.latestOtp,
+        onDismiss = viewModel::closeWebAuthDialog,
+        onSessionCaptured = viewModel::onWebViewSessionCaptured,
+      )
     }
   }
   }

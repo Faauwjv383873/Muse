@@ -18,6 +18,8 @@ enum class MuseNavTab {
   GOALS,
   SPACES,
   TASKS,
+  TEMP_MAIL,
+  AUTO_REFER,
   SETTINGS,
   SESSION_INSPECTOR,
 }

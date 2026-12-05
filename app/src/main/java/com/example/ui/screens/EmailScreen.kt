@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
@@ -31,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -64,6 +66,7 @@ fun EmailScreen(
   onSendOtp: () -> Unit,
   onDismissError: () -> Unit,
   onOpenInspector: () -> Unit,
+  onOpenWebAuth: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val extendedColors = LocalMuseExtendedColors.current
@@ -274,6 +277,21 @@ fun EmailScreen(
               )
             }
           }
+
+          OutlinedButton(
+            onClick = onOpenWebAuth,
+            enabled = !uiState.isLoading,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.fillMaxWidth().testTag("email_open_web_auth_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Language,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("ব্রাউজার (WebView) দিয়ে সাইন-আপ / লগইন")
+          }
         }
       }
 
@@ -281,6 +299,7 @@ fun EmailScreen(
         error = uiState.activeError,
         onDismiss = onDismissError,
         onOpenInspector = onOpenInspector,
+        onOpenWebAuth = onOpenWebAuth,
       )
 
       if (cookies.isNotEmpty()) {

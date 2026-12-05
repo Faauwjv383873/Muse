@@ -23,6 +23,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Http
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -308,6 +310,7 @@ fun RawErrorBanner(
   error: MuseApiErrorDetail?,
   onDismiss: () -> Unit,
   onOpenInspector: () -> Unit,
+  onOpenWebAuth: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val clipboard = LocalClipboardManager.current
@@ -387,13 +390,52 @@ fun RawErrorBanner(
             )
           }
 
-          if (error.statusCode == 403) {
-            Text(
-              text =
-                "HTTP 403 Forbidden usually means muse.ai rejected the CSRF token/cookie (hatch_native_auth_csrf) or the edge/WAF blocked this network/emulator IP. Tap \"Inspect HTTP\" to view the exact Request Headers, Cookie, and Set-Cookie values.",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f),
-            )
+          if (error.statusCode == 403 || error.rawBody.contains("registrationBlocked", ignoreCase = true)) {
+            val isRegBlocked = error.rawBody.contains("registrationBlocked", ignoreCase = true)
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Text(
+                  text = if (isRegBlocked) "⚠️ রেজিস্ট্রেশন ব্লক হয়েছে / Registration Blocked:" else "HTTP 403 Forbidden:",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                  text =
+                    if (isRegBlocked) {
+                      "Meta/Muse অ্যাকাউন্ট তৈরির সময় এই এরর দেয় কারণ:\n" +
+                        "১. বয়স অবশ্যই ১৮ বছর বা তার বেশি হতে হবে (১৮+ তারিখ যেমন 2000-01-01 বাছুন)।\n" +
+                        "২. ফোনে VPN চালু থাকলে তা Meta WAF ব্লক করে (ভিপিএন বন্ধ বা লোকেশন পরিবর্তন করুন)।\n" +
+                        "৩. নাম খালি থাকা যাবে না। নিচে Change Email দিয়ে নতুন করে চেষ্টা করুন।"
+                    } else {
+                      "HTTP 403 Forbidden usually means muse.ai rejected the CSRF token/cookie (hatch_native_auth_csrf) or the edge/WAF blocked this network/emulator IP. Tap \"Inspect HTTP\" to view the exact Request Headers, Cookie, and Set-Cookie values."
+                    },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                if (onOpenWebAuth != null) {
+                  Spacer(Modifier.height(6.dp))
+                  Button(
+                    onClick = onOpenWebAuth,
+                    modifier = Modifier.fillMaxWidth().testTag("error_banner_web_auth_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Language,
+                      contentDescription = null,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("ব্রাউজার (WebView) দিয়ে সাইন-আপ করুন")
+                  }
+                }
+              }
+            }
           }
 
           Row(

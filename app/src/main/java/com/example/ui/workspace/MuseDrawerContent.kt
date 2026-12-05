@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Create
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Http
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -219,6 +220,15 @@ fun MuseDrawerContent(
             testTag = "drawer_tasks",
           )
         }
+        item {
+          DrawerNavRow(
+            icon = Icons.Rounded.Email,
+            label = stringResource(R.string.tab_temp_mail),
+            selected = uiState.activeTab == MuseNavTab.TEMP_MAIL,
+            onClick = { onSelectTab(MuseNavTab.TEMP_MAIL) },
+            testTag = "drawer_temp_mail",
+          )
+        }
 
         item {
           HorizontalDivider(
@@ -343,6 +353,13 @@ fun MuseDrawerContent(
             selected = uiState.activeTab == MuseNavTab.SESSION_INSPECTOR,
             onClick = { onSelectTab(MuseNavTab.SESSION_INSPECTOR) },
             testTag = "drawer_session_inspector",
+          )
+          DrawerNavRow(
+            icon = Icons.Rounded.AutoAwesomeMosaic,
+            label = "Auto Refer (অটো রেফার)",
+            selected = uiState.activeTab == MuseNavTab.AUTO_REFER,
+            onClick = { onSelectTab(MuseNavTab.AUTO_REFER) },
+            testTag = "drawer_auto_refer",
           )
           if (showInspectorShortcut) {
             DrawerNavRow(

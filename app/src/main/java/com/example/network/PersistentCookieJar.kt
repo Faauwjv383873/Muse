@@ -145,6 +145,44 @@ class PersistentCookieJar(context: Context) : CookieJar {
     }
   }
 
+  fun importRawCookieHeader(domain: String, rawHeader: String) {
+    if (rawHeader.isBlank()) return
+    val now = System.currentTimeMillis()
+    val futureExpiry = now + 30L * 24L * 60L * 60L * 1000L
+    val pairs =
+      rawHeader.split(";").mapNotNull { part ->
+        val idx = part.indexOf('=')
+        if (idx <= 0) return@mapNotNull null
+        val name = part.substring(0, idx).trim()
+        val value = part.substring(idx + 1).trim()
+        if (name.isBlank() || value == "deleted") return@mapNotNull null
+        name to value
+      }
+    if (pairs.isEmpty()) return
+
+    synchronized(lock) {
+      for ((name, value) in pairs) {
+        val isHostCookie = name.startsWith("__Host-")
+        val normalizedDomain = if (isHostCookie) domain.trimStart('.') else domain.trimStart('.')
+        val stored =
+          StoredCookie(
+            name = name,
+            value = value,
+            domain = normalizedDomain,
+            path = "/",
+            expiresAt = futureExpiry,
+            secure = true,
+            httpOnly = false,
+            hostOnly = isHostCookie,
+            persistent = true,
+            updatedAt = now,
+          )
+        cookieMap[stored.key] = stored
+      }
+      persistAndEmitLocked()
+    }
+  }
+
   fun clearAll() {
     synchronized(lock) {
       cookieMap.clear()

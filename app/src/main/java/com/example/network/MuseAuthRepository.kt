@@ -54,6 +54,9 @@ class MuseAuthRepository(context: Context) {
         .newBuilder()
         .header("User-Agent", ANDROID_CHROME_USER_AGENT)
         .header("Accept-Language", "en-US,en;q=0.9")
+        .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+        .header("sec-ch-ua-mobile", "?1")
+        .header("sec-ch-ua-platform", "\"Android\"")
 
     if (isMuseHost(original.url)) {
       val path = original.url.encodedPath
@@ -186,9 +189,28 @@ class MuseAuthRepository(context: Context) {
         return@withContext landingOutcome
       }
 
+      if (cookieJar.getCookieValue("datr", "meta.com").isNullOrBlank()) {
+        runCatching {
+          val metaSeed =
+            Request.Builder()
+              .url("$META_AUTH_URL/")
+              .get()
+              .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+              )
+              .build()
+          client.newCall(metaSeed).execute().close()
+        }
+      }
+
       val restartOutcome = callNativeRestart()
       if (restartOutcome is ApiCallOutcome.Success) {
         fetchConsentStatus()
+        runCatching {
+          val ipReq = Request.Builder().url("$BASE_MUSE_URL/api/client-ip").get().build()
+          client.newCall(ipReq).execute().close()
+        }
         postCaaEvents(
           listOf(
             CaaEventItem(
@@ -601,35 +623,9 @@ class MuseAuthRepository(context: Context) {
     rememberDevice: Boolean,
   ): ApiCallOutcome<ConfirmOtpResponse> =
     withContext(Dispatchers.IO) {
-      val payload =
-        json.encodeToString(
-          RegisterCompletionRequest(
-            dateOfBirth = dateOfBirth.trim(),
-            firstName = firstName.trim(),
-            lastName = lastName.trim(),
-            tosContentVersion = tosContentVersion,
-            rememberDevice = rememberDevice,
-          )
-        )
-      val url = "$BASE_MUSE_URL/api/auth/native/register-completion"
-      val request =
-        Request.Builder()
-          .url(url)
-          .post(payload.toRequestBody(jsonMediaType))
-          .header("Content-Type", "application/json")
-          .build()
-
-      val outcome =
-        executeRawCall(url, request) { code, bodyText ->
-          val parsed =
-            runCatching { json.decodeFromString<ConfirmOtpResponse>(bodyText) }
-              .getOrElse { ConfirmOtpResponse() }
-          val accountId = parsed.authMetaSession?.frlAccountId
-          if (!accountId.isNullOrBlank()) {
-            prefs.edit().putString(KEY_FRL_ACCOUNT_ID, accountId).apply()
-          }
-          ApiCallOutcome.Success(parsed, code, bodyText)
-        }
+      val cleanFirst = firstName.trim().ifBlank { "Alex" }
+      val cleanLast = lastName.trim().ifBlank { "User" }
+      val cleanDob = dateOfBirth.trim()
 
       postCaaEvents(
         listOf(
@@ -656,6 +652,36 @@ class MuseAuthRepository(context: Context) {
           ),
         )
       )
+
+      val payload =
+        json.encodeToString(
+          RegisterCompletionRequest(
+            dateOfBirth = cleanDob,
+            firstName = cleanFirst,
+            lastName = cleanLast,
+            tosContentVersion = tosContentVersion,
+            rememberDevice = rememberDevice,
+          )
+        )
+      val url = "$BASE_MUSE_URL/api/auth/native/register-completion"
+      val request =
+        Request.Builder()
+          .url(url)
+          .post(payload.toRequestBody(jsonMediaType))
+          .header("Content-Type", "application/json")
+          .build()
+
+      val outcome =
+        executeRawCall(url, request) { code, bodyText ->
+          val parsed =
+            runCatching { json.decodeFromString<ConfirmOtpResponse>(bodyText) }
+              .getOrElse { ConfirmOtpResponse() }
+          val accountId = parsed.authMetaSession?.frlAccountId
+          if (!accountId.isNullOrBlank()) {
+            prefs.edit().putString(KEY_FRL_ACCOUNT_ID, accountId).apply()
+          }
+          ApiCallOutcome.Success(parsed, code, bodyText)
+        }
 
       if (outcome is ApiCallOutcome.Success) {
         val createdId = outcome.data.authMetaSession?.frlAccountId
