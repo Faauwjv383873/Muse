@@ -6,7 +6,10 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.FormBody
@@ -17,6 +20,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+
+@Serializable
+data class PersistedVmMeta(
+  val vmId: String,
+  val gatewayUrl: String,
+  val locale: String,
+  val cachedAtMs: Long,
+)
 
 class MuseAuthRepository(context: Context) {
 
@@ -46,6 +57,29 @@ class MuseAuthRepository(context: Context) {
 
   @Volatile
   private var lastPostAuthReferer: String = "$BASE_MUSE_URL/"
+
+  data class CachedAuthCheckSnapshot(
+    val result: PostLoginCallResult,
+    val vercelIdHeader: String?,
+    val recordedAtMs: Long,
+  )
+
+  data class CachedSessionSnapshot(
+    val statusCode: Int?,
+    val rawBody: String,
+    val recordedAtMs: Long,
+  )
+
+  private val saveAccountMutex = Mutex()
+  private val authCheckMutex = Mutex()
+  private val liveSessionMutex = Mutex()
+  private val statefulSharingMutex = Mutex()
+
+  @Volatile private var cachedSaveAccountResult: Pair<PostLoginCallResult, Long>? = null
+  @Volatile private var cachedAuthCheckSnapshot: CachedAuthCheckSnapshot? = null
+  @Volatile private var cachedLiveSessionSnapshot: CachedSessionSnapshot? = null
+  @Volatile private var lastStatefulSharingCompletedAtMs: Long = 0L
+  @Volatile private var lastVmWokenPair: Pair<String, Long>? = null
 
   private val headerInterceptor = Interceptor { chain ->
     val original = chain.request()
@@ -168,10 +202,13 @@ class MuseAuthRepository(context: Context) {
   fun invalidateMuseSessionCookies() {
     cookieJar.removeCookiesByName("hatch_sess", "muse.ai")
     lastPostAuthReferer = "$BASE_MUSE_URL/"
+    clearBootstrapCoalesceCache()
     prefs.edit()
       .remove(KEY_FRL_ACCOUNT_ID)
       .remove(KEY_VIEWER_ID)
       .remove(KEY_SESSION_BINDING_ID)
+      .remove(KEY_VM_META)
+      .remove(KEY_WORKSPACE_SNAPSHOT)
       .apply()
   }
 
@@ -180,8 +217,86 @@ class MuseAuthRepository(context: Context) {
     nativeCsrfToken = null
     lastLandingReferer = "$BASE_MUSE_URL/"
     lastPostAuthReferer = "$BASE_MUSE_URL/"
+    clearBootstrapCoalesceCache()
     waterfallId = UUID.randomUUID().toString()
     prefs.edit().clear().putString(KEY_WATERFALL_ID, waterfallId).apply()
+  }
+
+  fun getPersistedVmMeta(maxAgeMs: Long = 12 * 60 * 60_000L): PersistedVmMeta? {
+    val raw = prefs.getString(KEY_VM_META, null) ?: return null
+    val parsed = runCatching { json.decodeFromString<PersistedVmMeta>(raw) }.getOrNull() ?: return null
+    if (parsed.vmId.isBlank() || parsed.gatewayUrl.isBlank()) return null
+    if (System.currentTimeMillis() - parsed.cachedAtMs > maxAgeMs) return null
+    return parsed
+  }
+
+  fun savePersistedVmMeta(vmId: String, gatewayUrl: String, locale: String) {
+    if (vmId.isBlank() || gatewayUrl.isBlank()) return
+    val encoded =
+      runCatching {
+        json.encodeToString(
+          PersistedVmMeta(
+            vmId = vmId,
+            gatewayUrl = gatewayUrl,
+            locale = locale,
+            cachedAtMs = System.currentTimeMillis(),
+          )
+        )
+      }.getOrNull() ?: return
+    prefs.edit().putString(KEY_VM_META, encoded).apply()
+  }
+
+  fun clearPersistedVmMeta() {
+    prefs.edit().remove(KEY_VM_META).apply()
+  }
+
+  fun getPersistedWorkspaceSnapshot(
+    maxAgeMs: Long = 7 * 24 * 60 * 60_000L,
+  ): com.example.network.workspace.MuseWorkspaceSnapshot? {
+    val raw = prefs.getString(KEY_WORKSPACE_SNAPSHOT, null) ?: return null
+    val parsed =
+      runCatching {
+        json.decodeFromString<com.example.network.workspace.MuseWorkspaceSnapshot>(raw)
+      }.getOrNull() ?: return null
+    if (System.currentTimeMillis() - parsed.savedAtMs > maxAgeMs) return null
+    return parsed
+  }
+
+  fun savePersistedWorkspaceSnapshot(snapshot: com.example.network.workspace.MuseWorkspaceSnapshot) {
+    val encoded = runCatching { json.encodeToString(snapshot) }.getOrNull() ?: return
+    prefs.edit().putString(KEY_WORKSPACE_SNAPSHOT, encoded).apply()
+  }
+
+  fun clearPersistedWorkspaceSnapshot() {
+    prefs.edit().remove(KEY_WORKSPACE_SNAPSHOT).apply()
+  }
+
+  fun getAppearanceMode(): Int = prefs.getInt(KEY_APPEARANCE_MODE, 2).coerceIn(0, 2)
+
+  fun saveAppearanceMode(mode: Int) {
+    prefs.edit().putInt(KEY_APPEARANCE_MODE, mode.coerceIn(0, 2)).apply()
+  }
+
+  fun clearBootstrapCoalesceCache() {
+    cachedSaveAccountResult = null
+    cachedAuthCheckSnapshot = null
+    cachedLiveSessionSnapshot = null
+    lastStatefulSharingCompletedAtMs = 0L
+    lastVmWokenPair = null
+  }
+
+  fun wasStatefulSharingCompletedRecently(ttlMs: Long = 60_000L): Boolean =
+    System.currentTimeMillis() - lastStatefulSharingCompletedAtMs < ttlMs
+
+  fun wasVmWokenRecently(vmId: String, ttlMs: Long = 12_000L): Boolean {
+    val pair = lastVmWokenPair ?: return false
+    return pair.first == vmId && (System.currentTimeMillis() - pair.second < ttlMs)
+  }
+
+  fun markVmWoken(vmId: String) {
+    if (vmId.isNotBlank()) {
+      lastVmWokenPair = vmId to System.currentTimeMillis()
+    }
   }
 
   fun clearInspectorLogs() {
@@ -220,10 +335,6 @@ class MuseAuthRepository(context: Context) {
       val restartOutcome = callNativeRestart()
       if (restartOutcome is ApiCallOutcome.Success) {
         fetchConsentStatus()
-        runCatching {
-          val ipReq = Request.Builder().url("$BASE_MUSE_URL/api/client-ip").get().build()
-          client.newCall(ipReq).execute().close()
-        }
         postCaaEvents(
           listOf(
             CaaEventItem(
@@ -834,67 +945,142 @@ class MuseAuthRepository(context: Context) {
       jsonBody = null,
     )
 
-  suspend fun saveAccount(): PostLoginCallResult =
-    executePostLoginEndpoint(
-      label = "Save Account",
-      method = "POST",
-      url = "$BASE_MUSE_URL/api/auth/save-account",
-      jsonBody = null,
-    )
+  suspend fun saveAccount(forceRefresh: Boolean = false): PostLoginCallResult =
+    saveAccountMutex.withLock {
+      val cached = cachedSaveAccountResult
+      if (!forceRefresh && cached != null && cached.first.isSuccess &&
+        System.currentTimeMillis() - cached.second < 30_000L
+      ) {
+        return@withLock cached.first
+      }
+      val res =
+        executePostLoginEndpoint(
+          label = "Save Account",
+          method = "POST",
+          url = "$BASE_MUSE_URL/api/auth/save-account",
+          jsonBody = null,
+        )
+      if (res.isSuccess) {
+        cachedSaveAccountResult = res to System.currentTimeMillis()
+      }
+      res
+    }
 
-  suspend fun checkAuthAdmission(): PostLoginCallResult {
-    val result =
-      executePostLoginEndpoint(
-        label = "Auth Check",
-        method = "POST",
-        url = "$BASE_MUSE_URL/api/auth/check",
-        jsonBody = null,
-      )
-    val raw = result.rawBody
-    if (result.isSuccess && !raw.isNullOrBlank()) {
-      runCatching {
-        val obj = json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
-        val vId = (obj?.get("viewer_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
-        val sbId = (obj?.get("session_binding_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
-        saveAuthCheckIdentity(vId, sbId)
+  suspend fun checkAuthAdmission(forceRefresh: Boolean = false): PostLoginCallResult =
+    ensureAuthCheckSnapshot(forceRefresh = forceRefresh).result
+
+  suspend fun ensureAuthCheckSnapshot(forceRefresh: Boolean = false): CachedAuthCheckSnapshot =
+    authCheckMutex.withLock {
+      val cached = cachedAuthCheckSnapshot
+      if (!forceRefresh && cached != null &&
+        System.currentTimeMillis() - cached.recordedAtMs < 12_000L
+      ) {
+        return@withLock cached
+      }
+      val (result, vercelId) =
+        executePostLoginEndpointWithHeaders(
+          label = "Auth Check",
+          method = "POST",
+          url = "$BASE_MUSE_URL/api/auth/check",
+          jsonBody = null,
+        )
+      val raw = result.rawBody
+      if (result.isSuccess && !raw.isNullOrBlank()) {
+        runCatching {
+          val obj = json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+          val vId = (obj?.get("viewer_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+          val sbId = (obj?.get("session_binding_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+          saveAuthCheckIdentity(vId, sbId)
+        }
+      }
+      val snapshot =
+        CachedAuthCheckSnapshot(
+          result = result,
+          vercelIdHeader = vercelId,
+          recordedAtMs = System.currentTimeMillis(),
+        )
+      cachedAuthCheckSnapshot = snapshot
+      snapshot
+    }
+
+  suspend fun statefulSharing(forceRefresh: Boolean = false): PostLoginCallResult =
+    statefulSharingMutex.withLock {
+      if (!forceRefresh && wasStatefulSharingCompletedRecently(60_000L)) {
+        return@withLock PostLoginCallResult(
+          label = "Stateful Sharing",
+          method = "POST",
+          endpoint = "$BASE_MUSE_URL/api/hatch/stateful-sharing",
+          statusCode = 200,
+          rawBody = """{"ok":true,"cached":true}""",
+          errorMessage = null,
+          isLoading = false,
+        )
+      }
+      val res =
+        executePostLoginEndpoint(
+          label = "Stateful Sharing",
+          method = "POST",
+          url = "$BASE_MUSE_URL/api/hatch/stateful-sharing",
+          jsonBody = """{"enabled":false}""",
+        )
+      if (res.isSuccess) {
+        lastStatefulSharingCompletedAtMs = System.currentTimeMillis()
+      }
+      res
+    }
+
+  suspend fun ensureLiveSessionSnapshot(forceRefresh: Boolean = false): CachedSessionSnapshot =
+    liveSessionMutex.withLock {
+      val cached = cachedLiveSessionSnapshot
+      if (!forceRefresh && cached != null &&
+        System.currentTimeMillis() - cached.recordedAtMs < 8_000L
+      ) {
+        return@withLock cached
+      }
+      withContext(Dispatchers.IO) {
+        var sessionCode: Int? = null
+        var sessionRaw = ""
+        runCatching {
+          val sessReq =
+            Request.Builder()
+              .url("$BASE_MUSE_URL/api/session?vm_state=live")
+              .get()
+              .header("Accept", "application/json")
+              .header("Referer", lastPostAuthReferer)
+              .build()
+          client.newCall(sessReq).execute().use { resp ->
+            sessionCode = resp.code
+            sessionRaw = resp.body?.string().orEmpty()
+          }
+        }
+        val snap =
+          CachedSessionSnapshot(
+            statusCode = sessionCode,
+            rawBody = sessionRaw,
+            recordedAtMs = System.currentTimeMillis(),
+          )
+        if (sessionCode in 200..299 && sessionRaw.isNotBlank()) {
+          cachedLiveSessionSnapshot = snap
+        }
+        snap
       }
     }
-    return result
-  }
-
-  suspend fun statefulSharing(): PostLoginCallResult =
-    executePostLoginEndpoint(
-      label = "Stateful Sharing",
-      method = "POST",
-      url = "$BASE_MUSE_URL/api/hatch/stateful-sharing",
-      jsonBody = """{"enabled":false}""",
-    )
 
   suspend fun wakeVm(): PostLoginCallResult =
     withContext(Dispatchers.IO) {
+      val sessSnap = ensureLiveSessionSnapshot(forceRefresh = false)
+      val sessionCode = sessSnap.statusCode
+      val sessionRaw = sessSnap.rawBody
       var realVmId: String? = null
       var vmStatus: String? = null
-      var sessionRaw: String? = null
-      var sessionCode: Int? = null
-      runCatching {
-        val sessReq =
-          Request.Builder()
-            .url("$BASE_MUSE_URL/api/session?vm_state=live")
-            .get()
-            .header("Accept", "application/json")
-            .header("Referer", lastPostAuthReferer)
-            .build()
-        client.newCall(sessReq).execute().use { resp ->
-          sessionCode = resp.code
-          val rawBody = resp.body?.string().orEmpty()
-          sessionRaw = rawBody
-          if (resp.isSuccessful && rawBody.isNotBlank()) {
-            val obj = json.parseToJsonElement(rawBody) as? kotlinx.serialization.json.JsonObject
-            realVmId =
-              (obj?.get("vm_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
-                ?: (obj?.get("vmName") as? kotlinx.serialization.json.JsonPrimitive)?.content
-            vmStatus = (obj?.get("status") as? kotlinx.serialization.json.JsonPrimitive)?.content
-          }
+
+      if (sessionCode in 200..299 && sessionRaw.isNotBlank()) {
+        runCatching {
+          val obj = json.parseToJsonElement(sessionRaw) as? kotlinx.serialization.json.JsonObject
+          realVmId =
+            (obj?.get("vm_id") as? kotlinx.serialization.json.JsonPrimitive)?.content
+              ?: (obj?.get("vmName") as? kotlinx.serialization.json.JsonPrimitive)?.content
+          vmStatus = (obj?.get("status") as? kotlinx.serialization.json.JsonPrimitive)?.content
         }
       }
 
@@ -905,7 +1091,7 @@ class MuseAuthRepository(context: Context) {
           method = "GET",
           endpoint = "$BASE_MUSE_URL/api/session?vm_state=live",
           statusCode = sessionCode,
-          rawBody = sessionRaw?.ifBlank { "(no vm_id assigned yet)" },
+          rawBody = sessionRaw.ifBlank { "(no vm_id assigned yet)" },
           errorMessage = null,
           isLoading = false,
         )
@@ -934,12 +1120,17 @@ class MuseAuthRepository(context: Context) {
             awayMs = 0L,
           )
         )
-      executePostLoginEndpoint(
-        label = "VM Wake",
-        method = "POST",
-        url = "$BASE_MUSE_URL/api/hatch/vm/wake",
-        jsonBody = wakePayload,
-      )
+      val wakeResult =
+        executePostLoginEndpoint(
+          label = "VM Wake",
+          method = "POST",
+          url = "$BASE_MUSE_URL/api/hatch/vm/wake",
+          jsonBody = wakePayload,
+        )
+      if (wakeResult.isSuccess) {
+        markVmWoken(resolvedVmId)
+      }
+      wakeResult
     }
 
   private fun postCaaEvents(events: List<CaaEventItem>) {
@@ -963,8 +1154,9 @@ class MuseAuthRepository(context: Context) {
     withContext(Dispatchers.IO) {
       val url = "$BASE_MUSE_URL/api/falco"
       val tsMs = System.currentTimeMillis()
+      val sid = UUID.randomUUID().toString()
       val body =
-        """{"app_id":"hatch-web","events":[{"name":"$eventName","time":$tsMs,"data":$payloadJson}]}"""
+        """{"app_id":"hatch-web","sessionId":"$sid","events":[{"name":"$eventName","time":$tsMs,"data":$payloadJson}]}"""
       val request =
         Request.Builder()
           .url(url)
@@ -985,6 +1177,14 @@ class MuseAuthRepository(context: Context) {
     url: String,
     jsonBody: String?,
   ): PostLoginCallResult =
+    executePostLoginEndpointWithHeaders(label, method, url, jsonBody).first
+
+  private suspend fun executePostLoginEndpointWithHeaders(
+    label: String,
+    method: String,
+    url: String,
+    jsonBody: String?,
+  ): Pair<PostLoginCallResult, String?> =
     withContext(Dispatchers.IO) {
       val builder = Request.Builder().url(url).header("Referer", lastPostAuthReferer)
       if (method == "POST") {
@@ -1001,6 +1201,7 @@ class MuseAuthRepository(context: Context) {
       try {
         client.newCall(builder.build()).execute().use { response ->
           val rawBody = response.body?.string().orEmpty()
+          val vercelId = response.header("x-vercel-id")
           PostLoginCallResult(
             label = label,
             method = method,
@@ -1010,7 +1211,7 @@ class MuseAuthRepository(context: Context) {
             errorMessage =
               if (response.isSuccessful) null else "HTTP ${response.code} ${response.message}".trim(),
             isLoading = false,
-          )
+          ) to vercelId
         }
       } catch (e: IOException) {
         PostLoginCallResult(
@@ -1021,7 +1222,7 @@ class MuseAuthRepository(context: Context) {
           rawBody = null,
           errorMessage = "${e.javaClass.simpleName}: ${e.message}",
           isLoading = false,
-        )
+        ) to null
       }
     }
 
@@ -1085,5 +1286,8 @@ class MuseAuthRepository(context: Context) {
     private const val KEY_NODE_ID = "hatch_node_id"
     private const val KEY_VIEWER_ID = "viewer_id"
     private const val KEY_SESSION_BINDING_ID = "session_binding_id"
+    private const val KEY_VM_META = "persisted_vm_meta"
+    private const val KEY_WORKSPACE_SNAPSHOT = "persisted_workspace_snapshot"
+    private const val KEY_APPEARANCE_MODE = "appearance_mode"
   }
 }

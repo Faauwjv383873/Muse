@@ -19,6 +19,7 @@ import com.example.network.workspace.MuseAccountOverview
 import com.example.network.workspace.MuseJsonParsers
 import com.example.network.workspace.MuseNavTab
 import com.example.network.workspace.MuseWorkspaceRepository
+import com.example.network.workspace.MuseWorkspaceSnapshot
 import com.example.network.workspace.RedeemCodeResult
 import com.example.network.workspace.ScheduledTaskItem
 import com.example.network.workspace.SoulMemoryOverview
@@ -103,8 +104,32 @@ class MuseWorkspaceViewModel(
   private var eventObserverJob: Job? = null
   private var voiceKeepAliveJob: Job? = null
   private var voiceTranscriptPollJob: Job? = null
+  private var voiceWatchdogJob: Job? = null
 
   init {
+    val savedAppearance = authRepository.getAppearanceMode()
+    val cachedSnap =
+      if (authRepository.hasActiveSessionCookie()) authRepository.getPersistedWorkspaceSnapshot()
+      else null
+    if (cachedSnap != null) {
+      _uiState.update {
+        it.copy(
+          appearanceMode = savedAppearance,
+          sessions = cachedSnap.sessions,
+          activeSessionId = cachedSnap.activeSessionId,
+          activeSessionTitle = cachedSnap.activeSessionTitle.ifBlank { "Main chat" },
+          messages = cachedSnap.messages,
+          lastHistorySeq = cachedSnap.lastHistorySeq,
+          overview = cachedSnap.overview,
+          vmStatusMessage =
+            cachedSnap.overview.vmId.takeIf { id -> id.isNotBlank() }?.let { id -> "Reconnecting VM $id…" }
+              ?: "Reconnecting Muse VM…",
+        )
+      }
+    } else {
+      _uiState.update { it.copy(appearanceMode = savedAppearance) }
+    }
+
     viewModelScope.launch {
       repo.gateway.isConnectedFlow.collect { connected ->
         _uiState.update { state ->
@@ -126,6 +151,23 @@ class MuseWorkspaceViewModel(
         }
       }
     }
+  }
+
+  private fun persistWorkspaceSnapshot() {
+    if (!authRepository.hasActiveSessionCookie()) return
+    val st = _uiState.value
+    if (st.messages.isEmpty() && st.sessions.isEmpty() && st.overview.vmId.isBlank()) return
+    val snap =
+      MuseWorkspaceSnapshot(
+        activeSessionId = st.activeSessionId,
+        activeSessionTitle = st.activeSessionTitle,
+        sessions = st.sessions.take(30),
+        messages = if (st.activeSessionId == null) st.messages.takeLast(60) else emptyList(),
+        lastHistorySeq = if (st.activeSessionId == null) st.lastHistorySeq else 0L,
+        overview = st.overview,
+        savedAtMs = System.currentTimeMillis(),
+      )
+    authRepository.savePersistedWorkspaceSnapshot(snap)
   }
 
   fun getCookiesSnapshot(): List<StoredCookie> = repo.getCookiesSnapshot()
@@ -201,7 +243,6 @@ class MuseWorkspaceViewModel(
             )
           }
           startIncomingChatObserver()
-          launch { authRepository.postFalcoEvent("hatch_vm_connected", """{"vm_id":"$vmId"}""") }
           refreshInitialWorkspaceData()
         } catch (e: HatchBootstrapException) {
           if (handleSessionExpiredIfApplicable(e)) return@launch
@@ -294,6 +335,7 @@ class MuseWorkspaceViewModel(
 
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
+    voiceWatchdogJob?.cancel()
 
     _uiState.update {
       it.copy(
@@ -303,6 +345,7 @@ class MuseWorkspaceViewModel(
             isMicMuted = false,
             isSpeakerOn = true,
             webSessionReady = false,
+            showWebCallSheet = false,
             statusText = "Waking Muse VM…",
             errorMessage = null,
           ),
@@ -344,6 +387,25 @@ class MuseWorkspaceViewModel(
   }
 
   private fun startVoiceCallLoops(vmId: String) {
+    voiceWatchdogJob?.cancel()
+    voiceWatchdogJob =
+      viewModelScope.launch {
+        delay(18_000L)
+        _uiState.update { state ->
+          if (state.voiceCall.phase == VoiceCallPhase.ACTIVE && !state.voiceCall.webSessionReady) {
+            state.copy(
+              voiceCall =
+                state.voiceCall.copy(
+                  statusText = "Tap Open Web",
+                  errorMessage = "Auto-connect timed out. Tap 'Open Web' to start voice on Muse.",
+                ),
+            )
+          } else {
+            state
+          }
+        }
+      }
+
     voiceKeepAliveJob?.cancel()
     voiceKeepAliveJob =
       viewModelScope.launch {
@@ -383,6 +445,7 @@ class MuseWorkspaceViewModel(
   fun endLiveVoiceCall() {
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
+    voiceWatchdogJob?.cancel()
     _uiState.update {
       it.copy(
         voiceCall = VoiceCallUiState(phase = VoiceCallPhase.IDLE),
@@ -415,16 +478,45 @@ class MuseWorkspaceViewModel(
     }
   }
 
+  fun setWebCallSheetVisible(visible: Boolean) {
+    _uiState.update { state ->
+      if (state.voiceCall.phase == VoiceCallPhase.IDLE) return@update state
+      state.copy(
+        voiceCall = state.voiceCall.copy(showWebCallSheet = visible),
+      )
+    }
+  }
+
   fun onWebVoiceStateChanged(ready: Boolean, statusText: String) {
+    if (ready) {
+      voiceWatchdogJob?.cancel()
+    }
     _uiState.update { state ->
       if (state.voiceCall.phase == VoiceCallPhase.IDLE) return@update state
       state.copy(
         voiceCall =
           state.voiceCall.copy(
             webSessionReady = ready,
+            errorMessage = if (ready) null else state.voiceCall.errorMessage,
             statusText =
               if (state.voiceCall.isMicMuted && ready) "Mic muted"
               else statusText,
+          ),
+      )
+    }
+  }
+
+  fun onWebVoiceError(message: String) {
+    voiceWatchdogJob?.cancel()
+    _uiState.update { state ->
+      if (state.voiceCall.phase == VoiceCallPhase.IDLE) return@update state
+      state.copy(
+        voiceCall =
+          state.voiceCall.copy(
+            phase = VoiceCallPhase.ERROR,
+            showWebCallSheet = false,
+            statusText = "Call error",
+            errorMessage = message.ifBlank { "Live voice failed to connect." },
           ),
       )
     }
@@ -436,8 +528,10 @@ class MuseWorkspaceViewModel(
     eventObserverJob?.cancel()
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
+    voiceWatchdogJob?.cancel()
     repo.disconnect(clearBootstrapCache = true)
-    _uiState.value = MuseWorkspaceUiState()
+    authRepository.clearPersistedWorkspaceSnapshot()
+    _uiState.value = MuseWorkspaceUiState(appearanceMode = authRepository.getAppearanceMode())
   }
 
   override fun onCleared() {
@@ -445,6 +539,7 @@ class MuseWorkspaceViewModel(
     eventObserverJob?.cancel()
     voiceKeepAliveJob?.cancel()
     voiceTranscriptPollJob?.cancel()
+    voiceWatchdogJob?.cancel()
     repo.disconnect(clearBootstrapCache = false)
   }
 
@@ -729,6 +824,7 @@ class MuseWorkspaceViewModel(
     try {
       val list = repo.listSessions()
       _uiState.update { it.copy(sessions = list, isLoadingSessions = false) }
+      persistWorkspaceSnapshot()
     } catch (e: Throwable) {
       if (!handleSessionExpiredIfApplicable(e)) {
         _uiState.update {
@@ -751,6 +847,9 @@ class MuseWorkspaceViewModel(
           lastHistorySeq = maxSeq,
           isLoadingHistory = false,
         )
+      }
+      if (sessionId == null) {
+        persistWorkspaceSnapshot()
       }
     } catch (e: Throwable) {
       if (!handleSessionExpiredIfApplicable(e)) {
@@ -960,7 +1059,9 @@ class MuseWorkspaceViewModel(
   }
 
   fun setAppearanceMode(mode: Int) {
-    _uiState.update { it.copy(appearanceMode = mode.coerceIn(0, 2)) }
+    val clean = mode.coerceIn(0, 2)
+    authRepository.saveAppearanceMode(clean)
+    _uiState.update { it.copy(appearanceMode = clean) }
   }
 
   private suspend fun loadOverviewInternal() {
@@ -980,6 +1081,7 @@ class MuseWorkspaceViewModel(
             isLoadingOverview = false,
           )
         }
+        persistWorkspaceSnapshot()
       }
     } catch (_: Throwable) {
       _uiState.update { it.copy(isLoadingOverview = false) }
@@ -1036,7 +1138,7 @@ class MuseWorkspaceViewModel(
         }
         if (result.success) {
           connectWorkspace(forceReconnect = true)
-        } else {
+        } else if (_uiState.value.vmPhase == VmConnectionPhase.CONNECTED) {
           loadOverviewInternal()
         }
       } catch (e: Throwable) {

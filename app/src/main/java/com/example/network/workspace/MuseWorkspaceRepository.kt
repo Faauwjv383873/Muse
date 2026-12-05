@@ -20,6 +20,7 @@ import java.net.URLEncoder
 import java.util.Collections
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -71,6 +72,7 @@ class MuseWorkspaceRepository(
     )
 
   private val registerMutex = Mutex()
+  private val failedMediaCache = ConcurrentHashMap<String, Long>()
 
   @Volatile
   private var registeredSession: HatchGatewayClient.ActiveTunnelSession? = null
@@ -120,6 +122,7 @@ class MuseWorkspaceRepository(
 
   fun disconnect(clearBootstrapCache: Boolean = false) {
     registeredSession = null
+    failedMediaCache.clear()
     gateway.close(clearBootstrapCache = clearBootstrapCache)
   }
 
@@ -630,12 +633,12 @@ class MuseWorkspaceRepository(
     connectAndRegister()
     val soulDef = async {
       readVmTextOrNull("/soul")
-        ?: readVmTextOrNull("/api/session/fileserver-read?path=SOUL.md")
+        ?: readVmTextOrNull("/fs/raw/SOUL.md")
         ?: ""
     }
     val memDef = async {
       readVmTextOrNull("/memory")
-        ?: readVmTextOrNull("/api/session/fileserver-read?path=MEMORY.md")
+        ?: readVmTextOrNull("/fs/raw/MEMORY.md")
         ?: ""
     }
     val rawSoul = soulDef.await()
@@ -699,8 +702,13 @@ class MuseWorkspaceRepository(
           ?: walletObj?.strAny("balance_display", "credits", "remaining_credits", "weekly_usage")
           ?: ""
 
+      val avatarObj = idObj?.get("avatar") as? JsonObject
+      val rawAvatarUrl =
+        idObj?.strAny("avatar_url", "image_url", "profile_picture_url", "icon_url")
+          ?: avatarObj?.strAny("image_path", "url", "image_url")
+          ?: ""
       val avatarUrl =
-        idObj?.strAny("avatar_url", "image_url", "profile_picture_url", "icon_url") ?: ""
+        if (rawAvatarUrl.isNotBlank()) MuseJsonParsers.normalizeVmMediaUrl(rawAvatarUrl) else ""
 
       MuseAccountOverview(
         agentName = MuseJsonParsers.stripIsolates(agentName),
@@ -843,7 +851,22 @@ class MuseWorkspaceRepository(
         val success = resp.isSuccessful && (obj?.bool("success") != false)
         val redStatus = obj?.strAny("redemptionStatus", "status")
         val waitStatus = obj?.strAny("waitlistStatus")
-        val err = if (!success) (obj?.strAny("error", "message") ?: "HTTP ${resp.code}: $raw") else null
+        val err =
+          if (!success) {
+            val rawErr = obj?.strAny("error", "message") ?: "HTTP ${resp.code}: $raw"
+            if (resp.code == 403) {
+              val vercelId = resp.header("x-vercel-id")
+              val ipInfo = HatchBootstrap.probeClientIpSummary(authRepository.httpClient, json)
+              HatchBootstrap.formatRedeem403Message(
+                code = resp.code,
+                rawError = rawErr,
+                vercelIdHeader = vercelId,
+                clientIpInfo = ipInfo,
+              )
+            } else {
+              rawErr
+            }
+          } else null
         RedeemCodeResult(
           success = success,
           redemptionStatus = redStatus,
@@ -945,6 +968,21 @@ class MuseWorkspaceRepository(
       .crossfade(true)
       .build()
 
+  private fun isMediaCachedFailed(cacheKey: String): Boolean {
+    val failedAt = failedMediaCache[cacheKey] ?: return false
+    if (System.currentTimeMillis() - failedAt < 3 * 60_000L) {
+      return true
+    }
+    failedMediaCache.remove(cacheKey)
+    return false
+  }
+
+  private fun markMediaFailed(cacheKey: String) {
+    if (cacheKey.isNotBlank()) {
+      failedMediaCache[cacheKey] = System.currentTimeMillis()
+    }
+  }
+
   private inner class MuseMediaFetcherFactory : Fetcher.Factory<Uri> {
     override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
       val scheme = data.scheme.orEmpty()
@@ -953,6 +991,9 @@ class MuseWorkspaceRepository(
       return when {
         scheme.equals("data", ignoreCase = true) -> DataUriFetcher(data.toString(), options)
         scheme.equals("noise-vm", ignoreCase = true) -> NoiseVmMediaFetcher(data, options)
+        host.endsWith(".metaaivm.com", ignoreCase = true) &&
+          path.startsWith("/fs/raw/", ignoreCase = true) ->
+          MuseHttpOrNoiseFetcher(data, options)
         host.equals("muse.ai", ignoreCase = true) &&
           (
             path.contains("fileserver-read", ignoreCase = true) ||
@@ -985,28 +1026,29 @@ class MuseWorkspaceRepository(
     private val options: Options,
   ) : Fetcher {
     override suspend fun fetch(): FetchResult {
-      val vmPath = (uri.getQueryParameter("path") ?: uri.path.orEmpty()).trim()
-      if (vmPath.isBlank()) throw IOException("Empty noise-vm media path")
-      val encPath = URLEncoder.encode(vmPath, "UTF-8")
-      val rpcPath = "/api/session/fileserver-read?path=$encPath"
-      val altRpcPath = "/session/fileserver-read?path=$encPath"
+      val rawVmPath = (uri.getQueryParameter("path") ?: uri.path.orEmpty()).trim()
+      val relPath = MuseJsonParsers.normalizeVmFileRelativePath(rawVmPath)
+      if (relPath.isBlank()) throw IOException("Empty noise-vm media path")
+      val cacheKey = "noise-vm:$relPath"
+      if (isMediaCachedFailed(cacheKey)) {
+        throw IOException("Media unavailable (cached 404): $relPath")
+      }
 
-      val attempts: List<suspend () -> Pair<List<com.example.network.hatch.WireCodec.WireHeader>, ByteArray>> =
-        listOf(
-          { gateway.callBytes("GET", rpcPath, timeoutMs = 25_000L) },
-          { gateway.callBytes("POST", "/api/session/fileserver-read", """{"path":${q(vmPath)}}""", timeoutMs = 25_000L) },
-          { gateway.callBytes("GET", altRpcPath, timeoutMs = 25_000L) },
-          {
-            val vmId = gateway.currentVmId
-            val httpUrl =
-              if (!vmId.isNullOrBlank()) {
-                "https://muse.ai$rpcPath&vm_id=${URLEncoder.encode(vmId, "UTF-8")}"
-              } else {
-                "https://muse.ai$rpcPath"
-              }
-            fetchBytesViaHttp(httpUrl)
-          },
-        )
+      val encRelPath = MuseJsonParsers.encodeVmRelativePath(relPath)
+      val fsRawPath = "/fs/raw/$encRelPath"
+
+      val attempts = mutableListOf<suspend () -> Pair<List<com.example.network.hatch.WireCodec.WireHeader>, ByteArray>>()
+      // 1. Primary VM fileserver route over Noise XX (/fs/raw/...)
+      attempts.add { gateway.callBytes("GET", fsRawPath, timeoutMs = 20_000L) }
+      // 2. Direct VM HTTPS gateway fallback (https://<vmId>.metaaivm.com/fs/raw/...)
+      val vmId = gateway.currentVmId
+      if (!vmId.isNullOrBlank()) {
+        attempts.add { fetchBytesViaHttp("https://$vmId.metaaivm.com$fsRawPath") }
+      }
+      // 3. Fallback /files/ route only for non-workspace relative paths
+      if (!relPath.startsWith("workspace/", ignoreCase = true)) {
+        attempts.add { gateway.callBytes("GET", "/files/$encRelPath", timeoutMs = 15_000L) }
+      }
 
       var lastError: Throwable? = null
       for (attempt in attempts) {
@@ -1015,7 +1057,7 @@ class MuseWorkspaceRepository(
             val (headers, rawBytes) = attempt()
             val headerCt =
               headers.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
-            unwrapImagePayload(rawBytes, headerCt, guessMimeFromPath(vmPath))
+            unwrapImagePayload(rawBytes, headerCt, guessMimeFromPath(relPath))
           }
         if (outcome.isSuccess) {
           val (mime, imgBytes) = outcome.getOrThrow()
@@ -1028,7 +1070,8 @@ class MuseWorkspaceRepository(
         }
         lastError = outcome.exceptionOrNull()
       }
-      throw (lastError ?: IOException("Unable to load Noise VM media: $vmPath"))
+      markMediaFailed(cacheKey)
+      throw (lastError ?: IOException("Unable to load Noise VM media: $relPath"))
     }
   }
 
@@ -1038,6 +1081,9 @@ class MuseWorkspaceRepository(
   ) : Fetcher {
     override suspend fun fetch(): FetchResult {
       val urlStr = uri.toString()
+      if (isMediaCachedFailed(urlStr)) {
+        throw IOException("Media unavailable (cached): $urlStr")
+      }
       val pathParam = uri.getQueryParameter("path")?.trim()
       val pathWithQuery =
         buildString {
@@ -1048,13 +1094,29 @@ class MuseWorkspaceRepository(
         }
 
       val attempts = mutableListOf<suspend () -> Pair<List<com.example.network.hatch.WireCodec.WireHeader>, ByteArray>>()
-      attempts.add { fetchBytesViaHttp(urlStr) }
-      if (!pathParam.isNullOrBlank()) {
-        val enc = URLEncoder.encode(pathParam, "UTF-8")
-        attempts.add { gateway.callBytes("GET", "/api/session/fileserver-read?path=$enc", timeoutMs = 25_000L) }
-        attempts.add { gateway.callBytes("POST", "/api/session/fileserver-read", """{"path":${q(pathParam)}}""", timeoutMs = 25_000L) }
+      val isMetaVmFsRaw =
+        uri.host.orEmpty().endsWith(".metaaivm.com", ignoreCase = true) &&
+          pathWithQuery.startsWith("/fs/raw/", ignoreCase = true)
+
+      if (isMetaVmFsRaw) {
+        attempts.add { fetchBytesViaHttp(urlStr) }
+        attempts.add { gateway.callBytes("GET", pathWithQuery, timeoutMs = 20_000L) }
+      } else {
+        if (!pathParam.isNullOrBlank()) {
+          val encRelPath = MuseJsonParsers.encodeVmRelativePath(pathParam)
+          if (encRelPath.isNotBlank()) {
+            attempts.add { gateway.callBytes("GET", "/fs/raw/$encRelPath", timeoutMs = 20_000L) }
+            val vmId = gateway.currentVmId
+            if (!vmId.isNullOrBlank()) {
+              attempts.add { fetchBytesViaHttp("https://$vmId.metaaivm.com/fs/raw/$encRelPath") }
+            }
+          }
+        }
+        if (!pathWithQuery.contains("fileserver-read", ignoreCase = true)) {
+          attempts.add { fetchBytesViaHttp(urlStr) }
+          attempts.add { gateway.callBytes("GET", pathWithQuery, timeoutMs = 20_000L) }
+        }
       }
-      attempts.add { gateway.callBytes("GET", pathWithQuery, timeoutMs = 25_000L) }
 
       var lastError: Throwable? = null
       for (attempt in attempts) {
@@ -1076,6 +1138,7 @@ class MuseWorkspaceRepository(
         }
         lastError = outcome.exceptionOrNull()
       }
+      markMediaFailed(urlStr)
       throw (lastError ?: IOException("Unable to load Muse media"))
     }
   }

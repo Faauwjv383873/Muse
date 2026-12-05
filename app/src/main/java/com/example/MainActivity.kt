@@ -160,6 +160,15 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
     }
   }
 
+  LaunchedEffect(uiState.activeStage) {
+    if (uiState.activeStage == AuthStage.DASHBOARD) {
+      navController.navigate(RouteDashboard) {
+        popUpTo(navController.graph.id) { inclusive = true }
+        launchSingleTop = true
+      }
+    }
+  }
+
   LaunchedEffect(Unit) {
     viewModel.navEvents.collect { event ->
       when (event) {
@@ -469,6 +478,7 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
                       onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
                       onTargetCountChange = autoReferViewModel::onTargetCountChanged,
                       onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                      onSelectMailMode = autoReferViewModel::onSelectMailMode,
                       onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
                       onStartAutoRefer = autoReferViewModel::startAutoRefer,
                       onStopAutoRefer = autoReferViewModel::stopAutoRefer,
@@ -519,6 +529,7 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
                   onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
                   onTargetCountChange = autoReferViewModel::onTargetCountChanged,
                   onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                  onSelectMailMode = autoReferViewModel::onSelectMailMode,
                   onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
                   onStartAutoRefer = autoReferViewModel::startAutoRefer,
                   onStopAutoRefer = autoReferViewModel::stopAutoRefer,

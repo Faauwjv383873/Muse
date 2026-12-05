@@ -107,9 +107,21 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun bootstrapInitialState() {
+    if (!repository.hasActiveSessionCookie()) {
+      runCatching {
+        val cm = CookieManager.getInstance()
+        cm.getCookie("https://muse.ai")?.let { raw ->
+          repository.cookieJar.importRawCookieHeader("muse.ai", raw)
+        }
+        cm.getCookie("https://auth.meta.com")?.let { raw ->
+          repository.cookieJar.importRawCookieHeader("auth.meta.com", raw)
+        }
+      }
+    }
+
     val savedAccountId = repository.getSavedFrlAccountId()
     val savedEmail = repository.getSavedEmail()
-    val hasSessCookie = !repository.cookieJar.getCookieValue("hatch_sess", "muse.ai").isNullOrBlank()
+    val hasSessCookie = repository.hasActiveSessionCookie()
     val existingCsrf = repository.resolveActiveCsrfToken()
 
     _uiState.update {
@@ -118,17 +130,16 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         csrfToken = existingCsrf,
         email = savedEmail,
         frlAccountId = savedAccountId,
-        hasRestoredSession = hasSessCookie && !savedAccountId.isNullOrBlank(),
+        hasRestoredSession = hasSessCookie,
         activeStage =
-          if (hasSessCookie && !savedAccountId.isNullOrBlank()) AuthStage.DASHBOARD
+          if (hasSessCookie) AuthStage.DASHBOARD
           else AuthStage.EMAIL,
       )
     }
 
-    if (hasSessCookie && !savedAccountId.isNullOrBlank()) {
+    if (hasSessCookie) {
       _uiState.update { it.copy(initPhase = InitPhase.READY) }
       _navEvents.tryEmit(AuthNavEvent.ToDashboard)
-      runPostLoginPipeline()
     } else {
       initializeSession()
     }
@@ -729,6 +740,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     _uiState.update {
       it.copy(
         showWebAuthDialog = false,
+        hasRestoredSession = true,
         csrfToken = repository.resolveActiveCsrfToken() ?: it.csrfToken,
         activeStage = AuthStage.DASHBOARD,
         isLoading = false,

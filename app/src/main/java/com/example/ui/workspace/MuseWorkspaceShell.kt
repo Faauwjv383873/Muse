@@ -32,8 +32,10 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Newspaper
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
@@ -156,7 +158,11 @@ fun MuseWorkspaceShell(
     }
   }
 
-  if (drawerState.isOpen) {
+  if (workspaceState.voiceCall.showWebCallSheet) {
+    BackHandler {
+      workspaceViewModel.setWebCallSheetVisible(false)
+    }
+  } else if (drawerState.isOpen) {
     BackHandler {
       scope.launch { drawerState.close() }
     }
@@ -609,15 +615,69 @@ fun MuseWorkspaceShell(
     ) { innerPadding ->
       Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         if (workspaceState.voiceCall.phase == VoiceCallPhase.ACTIVE) {
-          MuseVoiceWebEngine(
-            targetUrl = workspaceState.voiceCall.targetUrl,
-            cookies = workspaceViewModel.getCookiesSnapshot(),
-            isMicMuted = workspaceState.voiceCall.isMicMuted,
-            onWebVoiceStateChanged = workspaceViewModel::onWebVoiceStateChanged,
-            modifier = Modifier.align(Alignment.TopStart),
-          )
+          val isSheetVisible = workspaceState.voiceCall.showWebCallSheet
+          Surface(
+            color = MaterialTheme.colorScheme.background,
+            modifier =
+              Modifier
+                .fillMaxSize()
+                .zIndex(if (isSheetVisible) 10f else -1f)
+                .alpha(if (isSheetVisible) 1f else 0.001f),
+          ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+              if (isSheetVisible) {
+                Surface(
+                  color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                  tonalElevation = 2.dp,
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Text(
+                      text = "Live Voice — ${workspaceState.overview.agentName.ifBlank { "Muse" }}",
+                      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      modifier = Modifier.weight(1f),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                      TextButton(
+                        onClick = { workspaceViewModel.setWebCallSheetVisible(false) },
+                        modifier = Modifier.testTag("minimize_voice_web_button"),
+                      ) {
+                        Text("Minimize")
+                      }
+                      TextButton(
+                        onClick = workspaceViewModel::endLiveVoiceCall,
+                        modifier = Modifier.testTag("end_voice_web_button"),
+                      ) {
+                        Text("End", color = MaterialTheme.colorScheme.error)
+                      }
+                    }
+                  }
+                }
+              }
+              MuseVoiceWebEngine(
+                targetUrl = workspaceState.voiceCall.targetUrl,
+                agentName = workspaceState.overview.agentName,
+                cookies = workspaceViewModel.getCookiesSnapshot(),
+                isMicMuted = workspaceState.voiceCall.isMicMuted,
+                isInteractive = isSheetVisible,
+                onWebVoiceStateChanged = workspaceViewModel::onWebVoiceStateChanged,
+                onWebVoiceError = workspaceViewModel::onWebVoiceError,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+              )
+            }
+          }
         }
-        when (workspaceState.activeTab) {
+        Surface(
+          color = MaterialTheme.colorScheme.background,
+          modifier = Modifier.fillMaxSize().zIndex(0f),
+        ) {
+          when (workspaceState.activeTab) {
           MuseNavTab.CHAT -> {
             MuseChatScreen(
               uiState = workspaceState,
@@ -639,6 +699,11 @@ fun MuseWorkspaceShell(
               onEndVoiceCall = workspaceViewModel::endLiveVoiceCall,
               onToggleVoiceMute = workspaceViewModel::toggleVoiceMicMuted,
               onToggleVoiceSpeaker = workspaceViewModel::toggleVoiceSpeaker,
+              onOpenVoiceWebView = { workspaceViewModel.setWebCallSheetVisible(true) },
+              onRetryVoiceCall = {
+                workspaceViewModel.endLiveVoiceCall()
+                workspaceViewModel.startLiveVoiceCall()
+              },
               onOpenRedeemDialog = workspaceViewModel::openRedeemDialog,
             )
           }
@@ -717,6 +782,7 @@ fun MuseWorkspaceShell(
                 onReferralCodeChange = autoReferViewModel::onReferralCodeChanged,
                 onTargetCountChange = autoReferViewModel::onTargetCountChanged,
                 onSelectPresetCount = autoReferViewModel::onSelectPresetCount,
+                onSelectMailMode = autoReferViewModel::onSelectMailMode,
                 onUseMyInviteCode = autoReferViewModel::useMyInviteCode,
                 onStartAutoRefer = autoReferViewModel::startAutoRefer,
                 onStopAutoRefer = autoReferViewModel::stopAutoRefer,
@@ -759,6 +825,7 @@ fun MuseWorkspaceShell(
               onDismissError = onDismissAuthError,
             )
           }
+        }
         }
       }
     }

@@ -16,6 +16,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
@@ -76,6 +77,7 @@ class HatchBootstrap(
   fun clearCache() {
     cachedVmMeta = null
     hasSentSetupProbe = false
+    authRepository.clearPersistedVmMeta()
   }
 
   private fun failSessionExpired(message: String): Nothing {
@@ -90,19 +92,34 @@ class HatchBootstrap(
         failSessionExpired("Muse session expired or missing (hatch_sess). Please sign in again.")
       }
 
-      val cached = cachedVmMeta?.takeIf { !bypassCache && System.currentTimeMillis() - it.cachedAtMs < 5 * 60_000L }
+      val cached =
+        if (bypassCache) {
+          null
+        } else {
+          cachedVmMeta?.takeIf { System.currentTimeMillis() - it.cachedAtMs < 5 * 60_000L }
+            ?: authRepository.getPersistedVmMeta()?.let { persisted ->
+              CachedVmMeta(
+                vmId = persisted.vmId,
+                gatewayUrl = persisted.gatewayUrl,
+                locale = persisted.locale,
+                cachedAtMs = persisted.cachedAtMs,
+              )
+            }
+        }
       if (cached != null) {
         val tokenResult =
           try {
             fetchHatchToken(cached.gatewayUrl, cached.vmId, null)
           } catch (e: HatchBootstrapException) {
-            if (e.isSessionExpired) throw e
+            if (e.isSessionExpired || e.isGeoGatedOrWaitlist) throw e
+            clearCache()
             null
           } catch (_: Throwable) {
             null
           }
         val quickAuthToken = tokenResult?.first
         if (!quickAuthToken.isNullOrBlank()) {
+          cachedVmMeta = cached.copy(cachedAtMs = System.currentTimeMillis())
           val quickNotary = tokenResult.second ?: fetchNotaryToken(cached.vmId, null)
           return@withContext HatchVmBootstrap(
             vmId = cached.vmId,
@@ -115,11 +132,17 @@ class HatchBootstrap(
         }
       }
 
-      // Parallelize auth/check and /api/session?vm_state=live so cold start is 2x faster
+      // Parallelize auth/check and /api/session?vm_state=live (coalesced with post-login pipeline unless bypassCache)
       val (authCheck, sessionObj) =
         coroutineScope {
-          val tokenDef = async { fetchAuthCheck(runSaveAccount = authRepository.getViewerId().isNullOrBlank()) }
-          val sessDef = async { getSessionJson() }
+          val tokenDef =
+            async {
+              fetchAuthCheck(
+                runSaveAccount = authRepository.getViewerId().isNullOrBlank(),
+                forceRefresh = bypassCache,
+              )
+            }
+          val sessDef = async { getSessionJson(forceRefresh = bypassCache) }
           tokenDef.await() to sessDef.await()
         }
       val accessToken = authCheck.accessToken
@@ -182,7 +205,11 @@ class HatchBootstrap(
       val resolvedVmId = vmId?.takeIf { it.isNotBlank() }
         ?: deriveVmIdFromGateway(gatewayUrl)
         ?: if (authCheck.admissionDeniedBody != null) {
-          throw buildAdmissionDeniedException(authCheck.admissionDeniedCode ?: 403, authCheck.admissionDeniedBody)
+          throw buildAdmissionDeniedException(
+            code = authCheck.admissionDeniedCode ?: 403,
+            rawBody = authCheck.admissionDeniedBody,
+            vercelIdHeader = authCheck.vercelIdHeader,
+          )
         } else {
           throw HatchBootstrapException(
             if (sessionUnavailableReason != null) {
@@ -204,6 +231,7 @@ class HatchBootstrap(
           locale = locale,
           cachedAtMs = System.currentTimeMillis(),
         )
+      authRepository.savePersistedVmMeta(resolvedVmId, resolvedGatewayUrl, locale)
 
       val alreadyLive =
         sessionStatus.equals("live", ignoreCase = true) ||
@@ -219,7 +247,11 @@ class HatchBootstrap(
           fetchHatchToken(resolvedGatewayUrl, resolvedVmId, accessToken)
         } catch (e: HatchBootstrapException) {
           if (!e.isSessionExpired && authCheck.admissionDeniedBody != null) {
-            throw buildAdmissionDeniedException(authCheck.admissionDeniedCode ?: 403, authCheck.admissionDeniedBody)
+            throw buildAdmissionDeniedException(
+              code = authCheck.admissionDeniedCode ?: 403,
+              rawBody = authCheck.admissionDeniedBody,
+              vercelIdHeader = authCheck.vercelIdHeader,
+            )
           }
           throw e
         }
@@ -247,6 +279,9 @@ class HatchBootstrap(
     wakeTrigger: String = "mount",
   ): Boolean =
     withContext(Dispatchers.IO) {
+      if (retryCount == 0 && wakeTrigger == "mount" && authRepository.wasVmWokenRecently(vmId)) {
+        return@withContext true
+      }
       val bodyJson =
         if (wakeTrigger == "resume") {
           """{"vm_id":${quoteJson(vmId)},"retry_count":$retryCount,"connect_attempt_id":${quoteJson(UUID.randomUUID().toString())},"wake_trigger":"resume"}"""
@@ -261,25 +296,28 @@ class HatchBootstrap(
       if (!accessToken.isNullOrBlank()) {
         builder.header("Authorization", "Bearer $accessToken")
       }
-      runCatching {
-        client.newCall(builder.build()).execute().use { resp ->
-          resp.body?.string()
-          resp.isSuccessful
-        }
-      }.getOrDefault(false)
+      val ok =
+        runCatching {
+          client.newCall(builder.build()).execute().use { resp ->
+            resp.body?.string()
+            resp.isSuccessful
+          }
+        }.getOrDefault(false)
+      if (ok) {
+        authRepository.markVmWoken(vmId)
+      }
+      ok
     }
 
   suspend fun runInitialSetupProbeIfNeeded() = withContext(Dispatchers.IO) {
     if (hasSentSetupProbe) return@withContext
     hasSentSetupProbe = true
     coroutineScope {
-      launch {
-        runCatching {
-          val req = Request.Builder().url("$BASE_MUSE_URL/api/hatch/stateful-sharing")
-            .post("""{"enabled":false}""".toRequestBody(jsonMediaType))
-            .header("Content-Type", "application/json")
-            .build()
-          client.newCall(req).execute().close()
+      if (!authRepository.wasStatefulSharingCompletedRecently()) {
+        launch {
+          runCatching {
+            authRepository.statefulSharing(forceRefresh = false)
+          }
         }
       }
       launch {
@@ -307,116 +345,93 @@ class HatchBootstrap(
     val accessToken: String? = null,
     val admissionDeniedCode: Int? = null,
     val admissionDeniedBody: String? = null,
+    val vercelIdHeader: String? = null,
   )
 
-  private fun buildAdmissionDeniedException(code: Int, rawBody: String): HatchBootstrapException {
+  private fun buildAdmissionDeniedException(
+    code: Int,
+    rawBody: String,
+    vercelIdHeader: String? = null,
+  ): HatchBootstrapException {
     val parsed = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
     val reason = parsed?.str("reason") ?: ""
     val detail = parsed?.str("detail") ?: parsed?.str("message")
-    val hint =
-      when {
-        reason.contains("geo", ignoreCase = true) || reason.contains("region", ignoreCase = true) || reason.contains("country", ignoreCase = true) ->
-          "আপনার বর্তমান IP/VPN লোকেশন Muse সাপোর্ট করছে না (reason=$reason)। ভালো কোনো US বা Canada (CA) VPN সার্ভার কানেক্ট করে Reconnect VM চাপুন।"
-        reason.contains("waitlist", ignoreCase = true) || reason.contains("activation", ignoreCase = true) || reason.contains("invite", ignoreCase = true) ->
-          "এই অ্যাকাউন্টটি এখনো অ্যাক্টিভেট হয়নি (reason=$reason)। নিচে 'Redeem Invite Code' বাটনে ট্যাপ করে একটি ইনভাইট কোড রিডিম করুন।"
-        else ->
-          "Muse admission blocked (HTTP $code${if (reason.isNotBlank()) ", reason=$reason" else ""}). US/CA VPN পরিবর্তন করুন অথবা Invite Code রিডিম করুন।"
-      }
+    val ipInfo = probeClientIpSummary(client, json)
     val summary =
-      buildString {
-        append(hint)
-        if (!detail.isNullOrBlank()) {
-          append("\nDetail: ").append(detail)
-        }
-        append("\nServer: ").append(rawBody.take(260))
-      }
+      formatAdmissionDeniedMessage(
+        code = code,
+        reason = reason,
+        detail = detail,
+        rawBody = rawBody,
+        vercelIdHeader = vercelIdHeader,
+        clientIpInfo = ipInfo,
+      )
     return HatchBootstrapException(summary, isGeoGatedOrWaitlist = true)
   }
 
-  private fun fetchAuthCheck(runSaveAccount: Boolean = true): AuthCheckResult {
+  private suspend fun fetchAuthCheck(
+    runSaveAccount: Boolean = true,
+    forceRefresh: Boolean = false,
+  ): AuthCheckResult {
     if (runSaveAccount) {
-      try {
-        val saveReq = Request.Builder()
-          .url("$BASE_MUSE_URL/api/auth/save-account")
-          .post(ByteArray(0).toRequestBody(null, 0, 0))
-          .build()
-        client.newCall(saveReq).execute().use { resp ->
-          if (resp.code == 401) {
-            failSessionExpired("Muse session expired on /api/auth/save-account (HTTP 401). Please sign in again.")
-          }
-        }
-      } catch (e: HatchBootstrapException) {
-        throw e
-      } catch (_: Throwable) {
+      val saveRes = runCatching { authRepository.saveAccount(forceRefresh = forceRefresh) }.getOrNull()
+      if (saveRes?.statusCode == 401) {
+        failSessionExpired("Muse session expired on /api/auth/save-account (HTTP 401). Please sign in again.")
       }
     }
 
-    val req =
-      Request.Builder()
-        .url("$BASE_MUSE_URL/api/auth/check")
-        .post(ByteArray(0).toRequestBody(null, 0, 0))
-        .build()
-    var deniedCode: Int? = null
-    var deniedBody: String? = null
-    var sessionExpiredCode: Int? = null
-    val token =
-      runCatching {
-        client.newCall(req).execute().use { resp ->
-          val raw = resp.body?.string().orEmpty()
-          val isSessionReason =
-            resp.code == 401 ||
-              (raw.contains("hatchAdmissionInvalidated", ignoreCase = true) && raw.contains("\"reason\":\"session\"", ignoreCase = true)) ||
-              raw.contains("Authentication required", ignoreCase = true)
-          if (isSessionReason) {
-            sessionExpiredCode = resp.code
-            return@use null
-          }
-          if (resp.code == 403 && (raw.contains("hatchAdmissionInvalidated") || raw.contains("activation"))) {
-            deniedCode = resp.code
-            deniedBody = raw.ifBlank { """{"status":403}""" }
-            return@use null
-          }
-          if (!resp.isSuccessful) return@use null
-          val obj = json.parseToJsonElement(raw).jsonObject
-          authRepository.saveAuthCheckIdentity(
-            viewerId = obj.str("viewer_id"),
-            sessionBindingId = obj.str("session_binding_id"),
-          )
-          obj.str("access_token")
-        }
-      }.getOrNull()
+    val snapshot = authRepository.ensureAuthCheckSnapshot(forceRefresh = forceRefresh)
+    val respCode = snapshot.result.statusCode
+    val raw = snapshot.result.rawBody.orEmpty()
 
-    if (sessionExpiredCode != null) {
-      failSessionExpired("Muse session expired or invalidated (HTTP $sessionExpiredCode). Please sign in again.")
+    val isSessionReason =
+      respCode == 401 ||
+        (raw.contains("hatchAdmissionInvalidated", ignoreCase = true) &&
+          raw.contains("\"reason\":\"session\"", ignoreCase = true)) ||
+        raw.contains("Authentication required", ignoreCase = true)
+    if (isSessionReason) {
+      failSessionExpired(
+        "Muse session expired or invalidated (HTTP ${respCode ?: 401}). Please sign in again."
+      )
     }
+
+    if (respCode == 403 &&
+      (raw.contains("hatchAdmissionInvalidated", ignoreCase = true) ||
+        raw.contains("activation", ignoreCase = true) ||
+        raw.contains("Forbidden", ignoreCase = true))
+    ) {
+      return AuthCheckResult(
+        accessToken = null,
+        admissionDeniedCode = respCode,
+        admissionDeniedBody = raw.ifBlank { """{"status":403}""" },
+        vercelIdHeader = snapshot.vercelIdHeader,
+      )
+    }
+
+    val token =
+      if (respCode in 200..299 && raw.isNotBlank()) {
+        runCatching {
+          json.parseToJsonElement(raw).jsonObject.str("access_token")
+        }.getOrNull()
+      } else {
+        null
+      }
+
     return AuthCheckResult(
       accessToken = token,
-      admissionDeniedCode = deniedCode,
-      admissionDeniedBody = deniedBody,
+      admissionDeniedCode = null,
+      admissionDeniedBody = null,
+      vercelIdHeader = null,
     )
   }
 
-  private fun getSessionJson(): JsonObject? {
-    val req =
-      Request.Builder()
-        .url("$BASE_MUSE_URL/api/session?vm_state=live")
-        .get()
-        .header("Accept", "application/json")
-        .build()
-    return try {
-      client.newCall(req).execute().use { resp ->
-        val raw = resp.body?.string().orEmpty()
-        if (resp.code == 401) {
-          failSessionExpired("Muse session expired on /api/session (HTTP 401). Please sign in again.")
-        }
-        if (!resp.isSuccessful || raw.isBlank()) return@use null
-        json.parseToJsonElement(raw).jsonObject
-      }
-    } catch (e: HatchBootstrapException) {
-      throw e
-    } catch (_: Throwable) {
-      null
+  private suspend fun getSessionJson(forceRefresh: Boolean = false): JsonObject? {
+    val snap = authRepository.ensureLiveSessionSnapshot(forceRefresh = forceRefresh)
+    if (snap.statusCode == 401) {
+      failSessionExpired("Muse session expired on /api/session (HTTP 401). Please sign in again.")
     }
+    if (snap.statusCode !in 200..299 || snap.rawBody.isBlank()) return null
+    return runCatching { json.parseToJsonElement(snap.rawBody).jsonObject }.getOrNull()
   }
 
   private data class HtmlScrapeResult(
@@ -521,7 +536,11 @@ class HatchBootstrap(
         failSessionExpired("Muse session expired on /api/hatch/token (HTTP 401). Please sign in again.")
       }
       if (resp.code == 403) {
-        throw buildAdmissionDeniedException(403, raw.ifBlank { """{"error":"Forbidden"}""" })
+        throw buildAdmissionDeniedException(
+          code = 403,
+          rawBody = raw.ifBlank { """{"error":"Forbidden"}""" },
+          vercelIdHeader = resp.header("x-vercel-id"),
+        )
       }
       if (!resp.isSuccessful) {
         throw HatchBootstrapException(
@@ -592,7 +611,192 @@ class HatchBootstrap(
       append('"')
     }
 
+  data class ClientIpInfo(
+    val ip: String? = null,
+    val country: String? = null,
+    val region: String? = null,
+    val city: String? = null,
+    val rawSummary: String? = null,
+  )
+
   companion object {
     private const val BASE_MUSE_URL = "https://muse.ai"
+
+    private val US_CA_VERCEL_POPS =
+      setOf(
+        "iad1", "cle1", "sfo1", "pdx1", "dfw1", "lax1", "ord1", "sea1",
+        "atl1", "bos1", "ewr1", "mia1", "jfk1", "lga1", "den1", "phx1",
+        "slc1", "msp1", "dtw1", "bna1", "clt1", "rdu1", "tpa1", "mco1",
+        "aus1", "iah1", "hou1", "stl1", "mci1",
+        "yyz1", "yul1", "yvr1", "yyc1", "yow1", "ywg1", "yhz1",
+      )
+
+    private val KNOWN_POP_LOCATIONS =
+      mapOf(
+        "bom1" to "Mumbai, India",
+        "del1" to "New Delhi, India",
+        "blr1" to "Bengaluru, India",
+        "hyd1" to "Hyderabad, India",
+        "sin1" to "Singapore",
+        "hkg1" to "Hong Kong",
+        "nrt1" to "Tokyo, Japan",
+        "hnd1" to "Tokyo, Japan",
+        "kix1" to "Osaka, Japan",
+        "icn1" to "Seoul, South Korea",
+        "syd1" to "Sydney, Australia",
+        "mel1" to "Melbourne, Australia",
+        "lhr1" to "London, UK",
+        "fra1" to "Frankfurt, Germany",
+        "cdg1" to "Paris, France",
+        "ams1" to "Amsterdam, Netherlands",
+        "dub1" to "Dublin, Ireland",
+        "dxb1" to "Dubai, UAE",
+        "gru1" to "Sao Paulo, Brazil",
+        "iad1" to "Washington DC, US",
+        "cle1" to "Cleveland, US",
+        "sfo1" to "San Francisco, US",
+        "pdx1" to "Portland, US",
+        "dfw1" to "Dallas, US",
+        "lax1" to "Los Angeles, US",
+        "ord1" to "Chicago, US",
+        "sea1" to "Seattle, US",
+        "atl1" to "Atlanta, US",
+        "bos1" to "Boston, US",
+        "ewr1" to "Newark, US",
+        "mia1" to "Miami, US",
+        "yyz1" to "Toronto, Canada",
+        "yul1" to "Montreal, Canada",
+        "yvr1" to "Vancouver, Canada",
+      )
+
+    fun extractVercelPop(vercelIdHeader: String?): String? {
+      if (vercelIdHeader.isNullOrBlank()) return null
+      val pop = vercelIdHeader.substringBefore("::").trim().lowercase(Locale.US)
+      return pop.takeIf { it.length in 3..6 && it.all { ch -> ch.isLetterOrDigit() } }
+    }
+
+    fun isNonUsCaRegion(pop: String?, clientIpInfo: ClientIpInfo?): Boolean {
+      val country = clientIpInfo?.country?.trim()?.uppercase(Locale.US)
+      if (!country.isNullOrBlank()) {
+        return country != "US" && country != "CA" && country != "USA" && country != "CANADA"
+      }
+      if (!pop.isNullOrBlank()) {
+        return !US_CA_VERCEL_POPS.contains(pop.lowercase(Locale.US))
+      }
+      return false
+    }
+
+    fun describeLocation(pop: String?, clientIpInfo: ClientIpInfo?): String? {
+      val parts = mutableListOf<String>()
+      val cityCountry = listOfNotNull(clientIpInfo?.city, clientIpInfo?.region, clientIpInfo?.country)
+        .filter { it.isNotBlank() }
+        .joinToString(", ")
+      if (cityCountry.isNotBlank()) {
+        parts += cityCountry
+      } else if (!pop.isNullOrBlank()) {
+        KNOWN_POP_LOCATIONS[pop.lowercase(Locale.US)]?.let { parts += it }
+      }
+      if (!pop.isNullOrBlank()) {
+        parts += "edge=$pop"
+      }
+      if (!clientIpInfo?.ip.isNullOrBlank()) {
+        parts += "ip=${clientIpInfo?.ip}"
+      }
+      return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+    }
+
+    fun parseClientIpResponse(raw: String, jsonCodec: Json): ClientIpInfo? {
+      val trimmed = raw.trim()
+      if (trimmed.isBlank()) return null
+      val obj = runCatching { jsonCodec.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+      if (obj != null) {
+        fun field(vararg keys: String): String? =
+          keys.firstNotNullOfOrNull { key ->
+            obj[key]?.let { el -> runCatching { el.jsonPrimitive.contentOrNull }.getOrNull() }?.takeIf { it.isNotBlank() }
+          }
+        val ip = field("ip", "clientIp", "client_ip", "address")
+        val country = field("country", "countryCode", "country_code", "geoCountry")
+        val region = field("region", "regionName", "state")
+        val city = field("city")
+        return ClientIpInfo(ip = ip, country = country, region = region, city = city, rawSummary = trimmed.take(120))
+      }
+      return ClientIpInfo(ip = trimmed.take(64), rawSummary = trimmed.take(120))
+    }
+
+    fun probeClientIpSummary(okHttpClient: OkHttpClient, jsonCodec: Json): ClientIpInfo? {
+      val req =
+        Request.Builder()
+          .url("$BASE_MUSE_URL/api/client-ip")
+          .get()
+          .header("Accept", "application/json")
+          .build()
+      return runCatching {
+        okHttpClient.newCall(req).execute().use { resp ->
+          val raw = resp.body?.string().orEmpty()
+          if (!resp.isSuccessful || raw.isBlank()) return@use null
+          parseClientIpResponse(raw, jsonCodec)
+        }
+      }.getOrNull()
+    }
+
+    fun formatAdmissionDeniedMessage(
+      code: Int,
+      reason: String,
+      detail: String?,
+      rawBody: String,
+      vercelIdHeader: String?,
+      clientIpInfo: ClientIpInfo?,
+    ): String {
+      val pop = extractVercelPop(vercelIdHeader)
+      val nonUsCa = isNonUsCaRegion(pop, clientIpInfo)
+      val locLabel = describeLocation(pop, clientIpInfo)
+      val hint =
+        when {
+          nonUsCa ->
+            "⚠️ আপনার ট্রাফিক বর্তমানে US/CA-এর বাইরে দিয়ে (${locLabel ?: "edge=${pop ?: "?"}"}) Muse-এ পৌঁছাচ্ছে। ফোনে VPN আইকন থাকলেও এই রিজিয়ন থেকে Muse admission এবং Invite Code রিডিম দুটোই ব্লক করে।\nসমাধান: VPN-এ একটি সক্রিয় USA বা Canada সার্ভার কানেক্ট করুন (split-tunneling বন্ধ রেখে), তারপর 'Reconnect VM' চাপুন।"
+          reason.contains("geo", ignoreCase = true) || reason.contains("region", ignoreCase = true) || reason.contains("country", ignoreCase = true) ->
+            "আপনার বর্তমান IP/VPN লোকেশন Muse সাপোর্ট করছে না (reason=$reason)। ভালো কোনো US বা Canada (CA) VPN সার্ভার কানেক্ট করে Reconnect VM চাপুন।"
+          reason.contains("waitlist", ignoreCase = true) || reason.contains("activation", ignoreCase = true) || reason.contains("invite", ignoreCase = true) ->
+            "এই অ্যাকাউন্টটি এখনো অ্যাক্টিভেট হয়নি (reason=$reason)। নিচে 'Redeem Invite Code' বাটনে ট্যাপ করে একটি ইনভাইট কোড রিডিম করুন (US/CA VPN চালু রেখে)।"
+          else ->
+            "Muse admission blocked (HTTP $code${if (reason.isNotBlank()) ", reason=$reason" else ""}). US/CA VPN পরিবর্তন করুন অথবা Invite Code রিডিম করুন।"
+        }
+      return buildString {
+        append(hint)
+        if (!locLabel.isNullOrBlank() && !nonUsCa) {
+          append("\nNetwork: ").append(locLabel)
+        }
+        if (!detail.isNullOrBlank()) {
+          append("\nDetail: ").append(detail)
+        }
+        append("\nServer: ").append(rawBody.take(260))
+      }
+    }
+
+    fun formatRedeem403Message(
+      code: Int,
+      rawError: String,
+      vercelIdHeader: String?,
+      clientIpInfo: ClientIpInfo?,
+    ): String {
+      val pop = extractVercelPop(vercelIdHeader)
+      val nonUsCa = isNonUsCaRegion(pop, clientIpInfo)
+      val locLabel = describeLocation(pop, clientIpInfo)
+      return buildString {
+        if (nonUsCa) {
+          append("HTTP $code Forbidden — Muse.ai আপনার বর্তমান IP/সার্ভার (${locLabel ?: "edge=${pop ?: "?"}"}) থেকে Invite Code রিডিম ব্লক করেছে।")
+          append("\nফোনে VPN চালু থাকলেও ট্রাফিক US/CA-তে যাচ্ছে না। VPN-এ USA বা Canada সার্ভার সিলেক্ট করে আবার চেষ্টা করুন।")
+        } else {
+          append("HTTP $code Forbidden — Invite Code রিডিম সার্ভার প্রত্যাখ্যান করেছে")
+          if (!locLabel.isNullOrBlank()) {
+            append(" ($locLabel)")
+          }
+          append("। US/CA VPN সার্ভার বা সেশন যাচাই করে আবার চেষ্টা করুন।")
+        }
+        if (rawError.isNotBlank()) {
+          append("\nDetail: ").append(rawError.take(180))
+        }
+      }
+    }
   }
 }

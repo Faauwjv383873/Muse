@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -80,19 +82,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.network.autorefer.AutoReferLogEntry
+import com.example.network.autorefer.AutoReferMailMode
 import com.example.network.autorefer.AutoReferStatus
 import com.example.network.autorefer.AutoReferUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AutoReferScreen(
   uiState: AutoReferUiState,
   onReferralCodeChange: (String) -> Unit,
   onTargetCountChange: (String) -> Unit,
   onSelectPresetCount: (Int) -> Unit,
+  onSelectMailMode: (AutoReferMailMode) -> Unit = {},
   onUseMyInviteCode: () -> Unit,
   onStartAutoRefer: () -> Unit,
   onStopAutoRefer: () -> Unit,
@@ -292,15 +296,16 @@ fun AutoReferScreen(
             )
 
             // Preset Quick Select Chips
-            Row(
+            FlowRow(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically,
+              verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
               Text(
                 text = "দ্রুত সিলেক্ট:",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.CenterVertically),
               )
               listOf(1, 3, 5, 10, 20).forEach { preset ->
                 FilterChip(
@@ -311,6 +316,32 @@ fun AutoReferScreen(
                   label = { Text("$preset টি") },
                   enabled = !uiState.isRunning,
                   modifier = Modifier.testTag("preset_count_$preset"),
+                )
+              }
+            }
+          }
+
+          // Mail Provider Selection
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "মেইল সার্ভার / Mail Provider",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              AutoReferMailMode.entries.forEach { mode ->
+                FilterChip(
+                  selected = uiState.mailMode == mode,
+                  onClick = {
+                    if (!uiState.isRunning) onSelectMailMode(mode)
+                  },
+                  label = { Text(mode.label, maxLines = 1) },
+                  enabled = !uiState.isRunning,
+                  modifier = Modifier.testTag("mail_mode_${mode.name.lowercase()}"),
                 )
               }
             }
@@ -478,6 +509,41 @@ fun AutoReferScreen(
                     contentDescription = "Copy email",
                     modifier = Modifier.size(14.dp),
                   )
+                }
+              }
+            }
+
+            if (!uiState.currentOtp.isNullOrBlank()) {
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth().testTag("auto_refer_live_otp"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Text(
+                    text = "প্রাপ্ত OTP কোড: ${uiState.currentOtp}",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  )
+                  IconButton(
+                    onClick = {
+                      clipboard.setText(AnnotatedString(uiState.currentOtp))
+                      Toast.makeText(context, "OTP কপি করা হয়েছে", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.size(24.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.ContentCopy,
+                      contentDescription = "Copy OTP",
+                      tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.size(14.dp),
+                    )
+                  }
                 }
               }
             }

@@ -1,5 +1,6 @@
 package com.example.network.workspace
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -34,6 +35,7 @@ enum class VmConnectionPhase {
   ERROR,
 }
 
+@Serializable
 data class ChatSessionSummary(
   val sessionId: String,
   val title: String,
@@ -45,11 +47,13 @@ data class ChatSessionSummary(
   val lastPreview: String?,
 )
 
+@Serializable
 data class ChatWidgetOption(
   val text: String,
   val buttonStyle: String = "dotted_lines",
 )
 
+@Serializable
 data class ChatMessageItem(
   val id: String,
   val seq: Long,
@@ -122,6 +126,7 @@ data class ApprovalItem(
   val connector: String?,
 )
 
+@Serializable
 data class ConnectorItem(
   val id: String,
   val name: String,
@@ -130,6 +135,7 @@ data class ConnectorItem(
   val needsReauth: Boolean,
 )
 
+@Serializable
 data class ChannelStatusItem(
   val id: String,
   val name: String,
@@ -137,6 +143,7 @@ data class ChannelStatusItem(
   val detail: String,
 )
 
+@Serializable
 data class InviteInfo(
   val inviteState: String = "",
   val showGift: Boolean = false,
@@ -165,6 +172,7 @@ data class RedeemCodeResult(
   val errorMessage: String? = null,
 )
 
+@Serializable
 data class TokenUsageInfo(
   val subscriptionType: String = "",
   val tierId: String = "",
@@ -176,6 +184,7 @@ data class TokenUsageInfo(
   val topupRowValueLabel: String = "",
 )
 
+@Serializable
 data class MuseAccountOverview(
   val agentName: String = "Muse",
   val userDisplayName: String = "",
@@ -195,6 +204,17 @@ data class MuseAccountOverview(
   val rawHealthJson: String = "",
 )
 
+@Serializable
+data class MuseWorkspaceSnapshot(
+  val activeSessionId: String? = null,
+  val activeSessionTitle: String = "Main chat",
+  val sessions: List<ChatSessionSummary> = emptyList(),
+  val messages: List<ChatMessageItem> = emptyList(),
+  val lastHistorySeq: Long = 0L,
+  val overview: MuseAccountOverview = MuseAccountOverview(),
+  val savedAtMs: Long = 0L,
+)
+
 enum class VoiceCallPhase {
   IDLE,
   PREPARING,
@@ -209,6 +229,7 @@ data class VoiceCallUiState(
   val isMicMuted: Boolean = false,
   val isSpeakerOn: Boolean = true,
   val webSessionReady: Boolean = false,
+  val showWebCallSheet: Boolean = false,
   val statusText: String = "",
   val errorMessage: String? = null,
   val targetUrl: String = "https://muse.ai/",
@@ -445,8 +466,8 @@ object MuseJsonParsers {
       }
     }
 
-    // 5. Markdown image syntax in text: ![alt](url) or data URI
-    val mdMatch = Regex("""!\[.*?\]\(((?:https?://|data:image/|/api/)[^\s\)]+)\)""").find(rawText)
+    // 5. Markdown image syntax in text: ![alt](url) or data URI or sandbox:// path
+    val mdMatch = Regex("""!\[.*?\]\(((?:https?://|data:image/|sandbox://|/api/)[^\s\)]+)\)""", RegexOption.IGNORE_CASE).find(rawText)
     if (mdMatch != null) {
       return normalizeUrl(mdMatch.groupValues[1])
     }
@@ -542,6 +563,34 @@ object MuseJsonParsers {
     return null
   }
 
+  fun normalizeVmMediaUrl(url: String): String = normalizeUrl(url)
+
+  fun normalizeVmFileRelativePath(rawPath: String): String {
+    var cleaned = stripIsolates(rawPath).trim()
+    if (cleaned.startsWith("sandbox://", ignoreCase = true)) {
+      cleaned = cleaned.substring("sandbox://".length)
+    } else if (cleaned.startsWith("sandbox:", ignoreCase = true)) {
+      cleaned = cleaned.substring("sandbox:".length)
+    }
+    return cleaned.trimStart('/')
+  }
+
+  fun encodeVmRelativePath(rawPath: String): String {
+    val rel = normalizeVmFileRelativePath(rawPath)
+    if (rel.isBlank()) return ""
+    val qIdx = rel.indexOf('?')
+    val pathPart = if (qIdx >= 0) rel.substring(0, qIdx) else rel
+    val queryPart = if (qIdx >= 0) rel.substring(qIdx) else ""
+    val encodedPath =
+      pathPart
+        .split('/')
+        .filter { it.isNotEmpty() }
+        .joinToString("/") { seg ->
+          java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+        }
+    return encodedPath + queryPart
+  }
+
   private fun normalizeUrl(url: String): String {
     val trimmed = stripIsolates(url)
     return when {
@@ -588,7 +637,7 @@ object MuseJsonParsers {
   private fun cleanWidgetTokens(text: String): String =
     text
       .replace(Regex("""\[\[?hatch_widget:[^\]]+\]?\]"""), "")
-      .replace(Regex("""!\[.*?\]\((https?://[^\s\)]+)\)"""), "")
+      .replace(Regex("""!\[.*?\]\((?:https?://|sandbox://|data:image/|/api/)[^\s\)]+\)""", RegexOption.IGNORE_CASE), "")
       .trim()
 
   fun parseFeed(root: JsonElement): List<FeedUnitItem> {

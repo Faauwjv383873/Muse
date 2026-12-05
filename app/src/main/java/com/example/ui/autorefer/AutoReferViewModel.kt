@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.network.HttpInspectorStore
 import com.example.network.autorefer.AutoReferEngine
 import com.example.network.autorefer.AutoReferLogEntry
+import com.example.network.autorefer.AutoReferMailMode
 import com.example.network.autorefer.AutoReferStatus
 import com.example.network.autorefer.AutoReferUiState
 import com.example.network.autorefer.ReferralAttemptResult
@@ -54,6 +55,10 @@ class AutoReferViewModel(
     }
   }
 
+  fun onSelectMailMode(mode: AutoReferMailMode) {
+    _uiState.update { it.copy(mailMode = mode) }
+  }
+
   fun setMyInviteCode(code: String?) {
     if (code.isNullOrBlank()) return
     _uiState.update { cur ->
@@ -78,6 +83,7 @@ class AutoReferViewModel(
     }
 
     val target = _uiState.value.targetCount.coerceAtLeast(1)
+    val selectedMailMode = _uiState.value.mailMode
 
     runnerJob?.cancel()
     runnerJob = viewModelScope.launch {
@@ -103,6 +109,7 @@ class AutoReferViewModel(
           it.copy(
             currentIteration = i,
             currentStepText = "Preparing referral $i of $target…",
+            currentOtp = null,
           )
         }
 
@@ -111,11 +118,13 @@ class AutoReferViewModel(
             engine.executeSingleReferral(
               referralCode = code,
               iterationIndex = i,
-              onStepUpdate = { stepText, email ->
+              mailMode = selectedMailMode,
+              onStepUpdate = { stepText, email, otp ->
                 _uiState.update {
                   it.copy(
                     currentStepText = stepText,
                     currentEmail = email ?: it.currentEmail,
+                    currentOtp = otp ?: it.currentOtp,
                   )
                 }
               },

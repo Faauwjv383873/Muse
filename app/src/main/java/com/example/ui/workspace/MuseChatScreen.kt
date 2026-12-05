@@ -128,6 +128,8 @@ fun MuseChatScreen(
   onEndVoiceCall: () -> Unit,
   onToggleVoiceMute: () -> Unit,
   onToggleVoiceSpeaker: () -> Unit,
+  onOpenVoiceWebView: () -> Unit = {},
+  onRetryVoiceCall: () -> Unit = {},
   onOpenRedeemDialog: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
@@ -320,6 +322,8 @@ fun MuseChatScreen(
           onToggleSpeaker = onToggleVoiceSpeaker,
           onToggleMute = onToggleVoiceMute,
           onEndCall = onEndVoiceCall,
+          onOpenWebView = onOpenVoiceWebView,
+          onRetryCall = onRetryVoiceCall,
           modifier =
             Modifier
               .align(Alignment.BottomEnd)
@@ -398,7 +402,7 @@ fun MuseChatScreen(
         val canToggleVoice =
           !hasText &&
             !uiState.isSendingMessage &&
-            (isVoiceActive || uiState.vmPhase == VmConnectionPhase.CONNECTED)
+            (isVoiceActive || uiState.vmPhase != VmConnectionPhase.GEO_GATED)
 
         Surface(
           shape = CircleShape,

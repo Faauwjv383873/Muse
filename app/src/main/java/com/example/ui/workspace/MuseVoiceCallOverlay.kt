@@ -2,9 +2,13 @@ package com.example.ui.workspace
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -22,6 +26,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +42,10 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,7 +59,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -68,98 +75,193 @@ import com.example.R
 import com.example.network.StoredCookie
 import com.example.network.workspace.VoiceCallPhase
 import com.example.network.workspace.VoiceCallUiState
+import org.json.JSONObject
 
 private const val VOICE_ANDROID_CHROME_UA =
-  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
 private const val VOICE_HOOK_JS = """
 (function() {
-  if (window.__museVoiceHooked) return;
-  window.__museVoiceHooked = true;
   window.__museAudioTracks = window.__museAudioTracks || [];
   window.__museMuted = !!window.__museMuted;
-  window.__museCallClicked = false;
+  window.__museCallClicked = window.__museCallClicked || false;
+  window.__museVoiceLive = window.__museVoiceLive || false;
 
-  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-    const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-    navigator.mediaDevices.getUserMedia = async function(constraints) {
-      const stream = await origGetUserMedia(constraints);
-      try {
-        stream.getAudioTracks().forEach(function(track) {
-          window.__museAudioTracks.push(track);
-          track.enabled = !window.__museMuted;
-        });
-        if (window.MuseVoiceBridge && window.MuseVoiceBridge.onVoiceState) {
-          window.MuseVoiceBridge.onVoiceState(true, window.__museMuted ? "Mic muted" : "Live");
-        }
-      } catch (e) {}
-      return stream;
-    };
+  function notifyState(ready, status) {
+    if (ready) window.__museVoiceLive = true;
+    try {
+      if (window.MuseVoiceBridge && window.MuseVoiceBridge.onVoiceState) {
+        window.MuseVoiceBridge.onVoiceState(!!ready, String(status || ''));
+      }
+    } catch (e) {}
   }
 
-  window.__museSetMuted = function(muted) {
-    window.__museMuted = !!muted;
-    (window.__museAudioTracks || []).forEach(function(t) {
-      try { t.enabled = !window.__museMuted; } catch (e) {}
-    });
-    const muteBtns = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(el) {
-      const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
-      return lbl.includes('mute') || lbl.includes('microphone') || lbl.includes('unmute');
-    });
-    muteBtns.forEach(function(btn) {
-      const lbl = (btn.getAttribute('aria-label') || '').toLowerCase();
-      const wantsUnmute = lbl.includes('unmute');
-      if ((window.__museMuted && !wantsUnmute) || (!window.__museMuted && wantsUnmute)) {
+  function notifyError(msg) {
+    try {
+      if (window.MuseVoiceBridge && window.MuseVoiceBridge.onVoiceError) {
+        window.MuseVoiceBridge.onVoiceError(String(msg || 'Voice error'));
+      }
+    } catch (e) {}
+  }
+
+  if (!window.__museVoiceHooked) {
+    window.__museVoiceHooked = true;
+
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async function(constraints) {
+        try {
+          const stream = await origGetUserMedia(constraints);
+          try {
+            stream.getAudioTracks().forEach(function(track) {
+              window.__museAudioTracks.push(track);
+              track.enabled = !window.__museMuted;
+            });
+            notifyState(true, window.__museMuted ? 'Mic muted' : 'Live');
+          } catch (inner) {}
+          return stream;
+        } catch (err) {
+          notifyError('Mic access failed: ' + (err && err.message ? err.message : String(err)));
+          throw err;
+        }
+      };
+    }
+
+    if (window.RTCPeerConnection) {
+      const OrigRTC = window.RTCPeerConnection;
+      const WrappedRTC = function(...args) {
+        const pc = new OrigRTC(...args);
+        try {
+          const onState = function() {
+            const st = pc.connectionState || pc.iceConnectionState || '';
+            if (st === 'connected' || st === 'completed') {
+              notifyState(true, window.__museMuted ? 'Mic muted' : 'Live');
+            } else if (st === 'failed') {
+              notifyError('WebRTC connection failed. Open Web View to retry.');
+            }
+          };
+          pc.addEventListener('connectionstatechange', onState);
+          pc.addEventListener('iceconnectionstatechange', onState);
+        } catch (e) {}
+        return pc;
+      };
+      WrappedRTC.prototype = OrigRTC.prototype;
+      Object.setPrototypeOf(WrappedRTC, OrigRTC);
+      window.RTCPeerConnection = WrappedRTC;
+    }
+
+    window.__museSetMuted = function(muted) {
+      window.__museMuted = !!muted;
+      (window.__museAudioTracks || []).forEach(function(t) {
+        try { t.enabled = !window.__museMuted; } catch (e) {}
+      });
+      const muteBtns = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(el) {
+        const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+        return lbl.includes('mute') || lbl.includes('unmute');
+      });
+      muteBtns.forEach(function(btn) {
+        const lbl = (btn.getAttribute('aria-label') || btn.innerText || '').toLowerCase();
+        const wantsUnmute = lbl.includes('unmute');
+        if ((window.__museMuted && !wantsUnmute) || (!window.__museMuted && wantsUnmute)) {
+          try { btn.click(); } catch (e) {}
+        }
+      });
+    };
+
+    window.__museEndCall = function() {
+      const endBtns = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(el) {
+        const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+        return lbl.includes('end call') || lbl.includes('hang up') || lbl.includes('leave call');
+      });
+      endBtns.forEach(function(btn) {
         try { btn.click(); } catch (e) {}
-      }
-    });
-  };
+      });
+      (window.__museAudioTracks || []).forEach(function(t) {
+        try { t.stop(); } catch (e) {}
+      });
+      window.__museAudioTracks = [];
+      window.__museVoiceLive = false;
+      window.__museCallClicked = false;
+    };
 
-  window.__museEndCall = function() {
-    const endBtns = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(el) {
-      const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
-      return lbl.includes('end call') || lbl.includes('hang up') || lbl.includes('leave call');
-    });
-    endBtns.forEach(function(btn) {
-      try { btn.click(); } catch (e) {}
-    });
-    (window.__museAudioTracks || []).forEach(function(t) {
-      try { t.stop(); } catch (e) {}
-    });
-    window.__museAudioTracks = [];
-  };
-
-  window.__museTryStartCall = function() {
-    if (window.__museAudioTracks.length > 0) {
-      if (window.MuseVoiceBridge && window.MuseVoiceBridge.onVoiceState) {
-        window.MuseVoiceBridge.onVoiceState(true, window.__museMuted ? "Mic muted" : "Live");
+    window.__museTryStartCall = function() {
+      if (window.__museVoiceLive || window.__museAudioTracks.length > 0) {
+        notifyState(true, window.__museMuted ? 'Mic muted' : 'Live');
+        return true;
       }
-      return true;
-    }
-    const candidates = Array.from(document.querySelectorAll('button,[role="button"]'));
-    const talkBtn = candidates.find(function(el) {
-      const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
-      return txt.includes('talk to muse') || txt.includes('start voice') || txt.includes('voice call') || txt.includes('live conversation');
-    });
-    if (talkBtn && !window.__museCallClicked) {
-      window.__museCallClicked = true;
-      try { talkBtn.click(); } catch (e) {}
-      if (window.MuseVoiceBridge && window.MuseVoiceBridge.onVoiceState) {
-        window.MuseVoiceBridge.onVoiceState(false, "Starting live audio…");
-      }
-      return true;
-    }
-    return false;
-  };
 
-  let attempts = 0;
-  const pollTimer = setInterval(function() {
-    attempts++;
-    const started = window.__museTryStartCall();
-    if (started || attempts >= 18) {
-      clearInterval(pollTimer);
-    }
-  }, 700);
+      const href = (window.location && window.location.href || '').toLowerCase();
+      if (href.includes('/oidc/logged-out') || href.includes('/login')) {
+        notifyError('Session logged out in web view. Sign in again.');
+        return true;
+      }
+      if (href.includes('/access')) {
+        notifyError('Muse access waitlist/geo-gate detected.');
+        return true;
+      }
+
+      const agent = (window.__museAgentName || 'muse').toLowerCase().trim();
+      const candidates = Array.from(document.querySelectorAll('button,[role="button"],a'));
+      const talkBtn = candidates.find(function(el) {
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (rect && rect.width === 0 && rect.height === 0) return false;
+        const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+        const title = (el.getAttribute('title') || '').toLowerCase();
+        const testId = (el.getAttribute('data-testid') || '').toLowerCase();
+        const text = (el.innerText || '').toLowerCase();
+        const combined = (aria + ' ' + title + ' ' + testId + ' ' + text).replace(/\s+/g, ' ').trim();
+        if (!combined) return false;
+        if (combined.includes('mute') || combined.includes('end call') || combined.includes('hang up') ||
+            combined.includes('send') || combined.includes('attach') || combined.includes('upload') ||
+            combined.includes('voice note') || combined.includes('dictation')) {
+          return false;
+        }
+        return combined.includes('talk to ' + agent) ||
+               combined.includes('call ' + agent) ||
+               combined.includes('talk to muse') ||
+               combined.includes('start voice') ||
+               combined.includes('voice call') ||
+               combined.includes('live conversation') ||
+               combined.includes('live voice') ||
+               combined.includes('audio call') ||
+               combined.includes('start call') ||
+               testId.includes('voice') ||
+               testId.includes('call') ||
+               aria === 'voice' ||
+               aria === 'call' ||
+               aria === 'talk';
+      });
+
+      if (talkBtn && !window.__museCallClicked) {
+        window.__museCallClicked = true;
+        try { talkBtn.click(); } catch (e) {}
+        notifyState(false, 'Starting live audio…');
+        return true;
+      }
+      return false;
+    };
+
+    try {
+      if (document.body && window.MutationObserver) {
+        const obs = new MutationObserver(function() {
+          if (!window.__museCallClicked && !window.__museVoiceLive) {
+            window.__museTryStartCall();
+          }
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+    } catch (e) {}
+
+    let attempts = 0;
+    const pollTimer = setInterval(function() {
+      attempts++;
+      const handled = window.__museTryStartCall();
+      if (window.__museVoiceLive || (handled && window.__museAudioTracks.length > 0) || attempts >= 30) {
+        clearInterval(pollTimer);
+      }
+    }, 700);
+  }
 })();
 """
 
@@ -216,11 +318,49 @@ fun MuseVoiceAudioController(voiceCall: VoiceCallUiState) {
       @Suppress("DEPRECATION")
       val prevSpeaker = audioManager.isSpeakerphoneOn
 
+      val focusListener = AudioManager.OnAudioFocusChangeListener { }
+      val focusRequest: AudioFocusRequest? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val attrs =
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build()
+          AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+        } else {
+          null
+        }
+
+      runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+          audioManager.requestAudioFocus(focusRequest)
+        } else {
+          @Suppress("DEPRECATION")
+          audioManager.requestAudioFocus(
+            focusListener,
+            AudioManager.STREAM_VOICE_CALL,
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+          )
+        }
+      }
+
       audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
       applySpeakerRoute(audioManager, speakerOn = true)
       audioManager.isMicrophoneMute = false
 
       onDispose {
+        runCatching {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+          } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+          }
+        }
         audioManager.isMicrophoneMute = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           runCatching { audioManager.clearCommunicationDevice() }
@@ -263,20 +403,33 @@ private fun applySpeakerRoute(audioManager: AudioManager, speakerOn: Boolean) {
 @Composable
 fun MuseVoiceWebEngine(
   targetUrl: String,
+  agentName: String,
   cookies: List<StoredCookie>,
   isMicMuted: Boolean,
+  isInteractive: Boolean,
   onWebVoiceStateChanged: (Boolean, String) -> Unit,
+  onWebVoiceError: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
   val currentCallback by rememberUpdatedState(onWebVoiceStateChanged)
+  val currentErrorCallback by rememberUpdatedState(onWebVoiceError)
+  val currentAgentName by rememberUpdatedState(agentName)
 
   val webView =
     remember(context) {
       syncCookiesToWebView(cookies)
       WebView(context).apply {
+        layoutParams =
+          ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          )
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
         settings.mediaPlaybackRequiresUserGesture = false
         settings.userAgentString = VOICE_ANDROID_CHROME_UA
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -288,6 +441,13 @@ fun MuseVoiceWebEngine(
             fun onVoiceState(ready: Boolean, status: String) {
               post {
                 currentCallback(ready, status)
+              }
+            }
+
+            @JavascriptInterface
+            fun onVoiceError(message: String) {
+              post {
+                currentErrorCallback(message)
               }
             }
           },
@@ -305,14 +465,31 @@ fun MuseVoiceWebEngine(
                 request.deny()
               }
             }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+              return super.onConsoleMessage(consoleMessage)
+            }
           }
 
         webViewClient =
           object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
               super.onPageFinished(view, url)
-              view?.evaluateJavascript(VOICE_HOOK_JS, null)
-              view?.evaluateJavascript("window.__museMuted = $isMicMuted;", null)
+              val cleanUrl = url.orEmpty().lowercase()
+              when {
+                cleanUrl.contains("/oidc/logged-out") ->
+                  currentErrorCallback("Muse session logged out in web view. Sign in again.")
+                cleanUrl.contains("/access") ->
+                  currentErrorCallback("Muse access waitlist or geo-gate active in web view.")
+                else -> {
+                  val quotedAgent = JSONObject.quote(currentAgentName.ifBlank { "Muse" })
+                  view?.evaluateJavascript(
+                    "window.__museAgentName = $quotedAgent; window.__museMuted = $isMicMuted;",
+                    null,
+                  )
+                  view?.evaluateJavascript(VOICE_HOOK_JS, null)
+                }
+              }
             }
           }
       }
@@ -329,6 +506,11 @@ fun MuseVoiceWebEngine(
     webView.evaluateJavascript("window.__museSetMuted && window.__museSetMuted($isMicMuted);", null)
   }
 
+  LaunchedEffect(isInteractive) {
+    webView.isFocusable = isInteractive
+    webView.isFocusableInTouchMode = isInteractive
+  }
+
   DisposableEffect(webView) {
     onDispose {
       runCatching {
@@ -340,10 +522,13 @@ fun MuseVoiceWebEngine(
     }
   }
 
-  // Keep WebView attached at 1dp so Chromium sustains active WebAudio/mic timers during the voice call
   AndroidView(
     factory = { webView },
-    modifier = modifier.size(1.dp).alpha(0.01f),
+    update = { view ->
+      view.isFocusable = isInteractive
+      view.isFocusableInTouchMode = isInteractive
+    },
+    modifier = modifier,
   )
 }
 
@@ -354,6 +539,8 @@ fun MuseFloatingAvatarCard(
   onToggleSpeaker: () -> Unit,
   onToggleMute: () -> Unit,
   onEndCall: () -> Unit,
+  onOpenWebView: () -> Unit = {},
+  onRetryCall: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val infiniteTransition = rememberInfiniteTransition(label = "avatarPulse")
@@ -376,6 +563,7 @@ fun MuseFloatingAvatarCard(
       onToggleSpeaker = onToggleSpeaker,
       onToggleMute = onToggleMute,
       onEndCall = onEndCall,
+      onOpenWebView = onOpenWebView,
       modifier = modifier,
     )
     return
@@ -388,8 +576,8 @@ fun MuseFloatingAvatarCard(
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
     modifier =
       modifier
-        .width(184.dp)
-        .height(252.dp)
+        .width(212.dp)
+        .height(272.dp)
         .testTag("voice_floating_avatar_card"),
   ) {
     Box(modifier = Modifier.fillMaxSize()) {
@@ -461,23 +649,55 @@ fun MuseFloatingAvatarCard(
         }
       }
 
-      if (voiceCall.phase == VoiceCallPhase.ERROR && !voiceCall.errorMessage.isNullOrBlank()) {
-        Surface(
-          shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.95f),
+      if (!voiceCall.errorMessage.isNullOrBlank()) {
+        Column(
           modifier =
             Modifier
               .align(Alignment.Center)
-              .padding(horizontal = 12.dp),
+              .padding(horizontal = 10.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          Text(
-            text = voiceCall.errorMessage,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onErrorContainer,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(8.dp),
-          )
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color =
+              if (voiceCall.phase == VoiceCallPhase.ERROR) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.95f)
+              else Color.White.copy(alpha = 0.94f),
+          ) {
+            Text(
+              text = voiceCall.errorMessage,
+              style = MaterialTheme.typography.labelSmall,
+              color =
+                if (voiceCall.phase == VoiceCallPhase.ERROR) MaterialTheme.colorScheme.onErrorContainer
+                else Color(0xFF111827),
+              maxLines = 3,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(8.dp),
+            )
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (voiceCall.phase == VoiceCallPhase.ERROR) {
+              FilledTonalButton(
+                onClick = onRetryCall,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.height(30.dp).testTag("voice_retry_button"),
+              ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Retry", style = MaterialTheme.typography.labelSmall)
+              }
+            } else {
+              FilledTonalButton(
+                onClick = onOpenWebView,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.height(30.dp).testTag("voice_open_web_button"),
+              ) {
+                Icon(Icons.Rounded.OpenInFull, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Open Web", style = MaterialTheme.typography.labelSmall)
+              }
+            }
+          }
         }
       }
 
@@ -487,6 +707,7 @@ fun MuseFloatingAvatarCard(
         onToggleSpeaker = onToggleSpeaker,
         onToggleMute = onToggleMute,
         onEndCall = onEndCall,
+        onOpenWebView = onOpenWebView,
         modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
       )
     }
@@ -499,6 +720,7 @@ private fun VoiceControlsPill(
   onToggleSpeaker: () -> Unit,
   onToggleMute: () -> Unit,
   onEndCall: () -> Unit,
+  onOpenWebView: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   Surface(
@@ -509,9 +731,9 @@ private fun VoiceControlsPill(
     modifier = modifier,
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+      modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(2.dp),
+      horizontalArrangement = Arrangement.spacedBy(0.dp),
     ) {
       IconButton(
         onClick = onToggleSpeaker,
@@ -523,7 +745,7 @@ private fun VoiceControlsPill(
             else Icons.AutoMirrored.Rounded.VolumeOff,
           contentDescription = stringResource(R.string.cd_voice_speaker),
           tint = if (voiceCall.isSpeakerOn) Color(0xFF111827) else Color(0xFF9CA3AF),
-          modifier = Modifier.size(21.dp),
+          modifier = Modifier.size(20.dp),
         )
       }
 
@@ -537,8 +759,22 @@ private fun VoiceControlsPill(
             else Icons.Rounded.Mic,
           contentDescription = stringResource(R.string.cd_voice_mute),
           tint = if (voiceCall.isMicMuted) Color(0xFFD97706) else Color(0xFF111827),
-          modifier = Modifier.size(21.dp),
+          modifier = Modifier.size(20.dp),
         )
+      }
+
+      if (voiceCall.phase == VoiceCallPhase.ACTIVE) {
+        IconButton(
+          onClick = onOpenWebView,
+          modifier = Modifier.size(48.dp).testTag("voice_expand_web_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.OpenInFull,
+            contentDescription = "Open interactive voice view",
+            tint = Color(0xFF374151),
+            modifier = Modifier.size(18.dp),
+          )
+        }
       }
 
       IconButton(
@@ -549,7 +785,7 @@ private fun VoiceControlsPill(
           imageVector = Icons.Rounded.CallEnd,
           contentDescription = stringResource(R.string.cd_voice_end_call),
           tint = Color(0xFFD93025),
-          modifier = Modifier.size(22.dp),
+          modifier = Modifier.size(21.dp),
         )
       }
     }

@@ -13,6 +13,13 @@ enum class AutoReferStatus {
 }
 
 @Serializable
+enum class AutoReferMailMode(val label: String) {
+  AUTO("Auto (Random + Domain)"),
+  RANDOM("Random (temp-mail.org)"),
+  DOMAIN("Domain (temp-mail.io)"),
+}
+
+@Serializable
 data class AutoReferLogEntry(
   val id: String = java.util.UUID.randomUUID().toString(),
   val timestampMs: Long = System.currentTimeMillis(),
@@ -30,6 +37,7 @@ data class AutoReferUiState(
   val referralCode: String = "",
   val targetCount: Int = 5,
   val targetCountInput: String = "5",
+  val mailMode: AutoReferMailMode = AutoReferMailMode.AUTO,
   val completedCount: Int = 0,
   val failedCount: Int = 0,
   val currentIteration: Int = 0,

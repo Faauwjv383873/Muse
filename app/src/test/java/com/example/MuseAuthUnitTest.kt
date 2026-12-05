@@ -250,4 +250,135 @@ class MuseAuthUnitTest {
     assertNotNull(clearedSess)
     assertTrue(clearedSess!!.expiresAt <= System.currentTimeMillis() || clearedSess.value.isBlank())
   }
+
+  @Test
+  fun `detects non-US Vercel edge POP and formats clear 403 geo diagnostics for auth and redeem`() {
+    val popBom = com.example.network.hatch.HatchBootstrap.extractVercelPop("bom1::v95d9-1796555638470-aa1788a015f4")
+    assertEquals("bom1", popBom)
+    assertTrue(com.example.network.hatch.HatchBootstrap.isNonUsCaRegion(popBom, null))
+
+    val popIad = com.example.network.hatch.HatchBootstrap.extractVercelPop("iad1::cle1::abc-123")
+    assertEquals("iad1", popIad)
+    assertFalse(com.example.network.hatch.HatchBootstrap.isNonUsCaRegion(popIad, null))
+
+    val ipBd =
+      com.example.network.hatch.HatchBootstrap.parseClientIpResponse(
+        """{"ip":"103.1.2.3","country":"BD","city":"Dhaka"}""",
+        json,
+      )
+    assertNotNull(ipBd)
+    assertTrue(com.example.network.hatch.HatchBootstrap.isNonUsCaRegion("iad1", ipBd))
+
+    val redeemMsg =
+      com.example.network.hatch.HatchBootstrap.formatRedeem403Message(
+        code = 403,
+        rawError = "Forbidden",
+        vercelIdHeader = "bom1::bngk7-1796555638909-d6971b68265a",
+        clientIpInfo = null,
+      )
+    assertTrue(redeemMsg.contains("Mumbai, India"))
+    assertTrue(redeemMsg.contains("edge=bom1"))
+    assertTrue(redeemMsg.contains("USA"))
+
+    val admissionMsg =
+      com.example.network.hatch.HatchBootstrap.formatAdmissionDeniedMessage(
+        code = 403,
+        reason = "activation",
+        detail = null,
+        rawBody = """{"type":"hatchAdmissionInvalidated","reason":"activation","status":403}""",
+        vercelIdHeader = "bom1::v95d9-1796555638470-aa1788a015f4",
+        clientIpInfo = null,
+      )
+    assertTrue(admissionMsg.contains("edge=bom1"))
+    assertTrue(admissionMsg.contains("US/CA"))
+  }
+
+  @Test
+  fun `normalizes sandbox vm paths for fs-raw and extracts sandbox markdown images`() {
+    assertEquals(
+      "workspace/onboarding_tour/avatars.png",
+      com.example.network.workspace.MuseJsonParsers.normalizeVmFileRelativePath(
+        "sandbox://workspace/onboarding_tour/avatars.png"
+      ),
+    )
+    assertEquals(
+      "workspace/my%20images/pic.webp?v=123",
+      com.example.network.workspace.MuseJsonParsers.encodeVmRelativePath(
+        "/workspace/my images/pic.webp?v=123"
+      ),
+    )
+
+    val historySandbox = json.parseToJsonElement(
+      """{"chat_events":[
+        {"seq":30,"event_name":"message.assistant","payload":{"role":"assistant","display_text":"Here it is!\n\n![art](sandbox://workspace/proactivity/paint.webp)"}}
+      ]}"""
+    )
+    val (_, msgs) = com.example.network.workspace.MuseJsonParsers.parseHistoryEvents(historySandbox)
+    assertEquals(1, msgs.size)
+    assertEquals(
+      "noise-vm://fileserver-read?path=sandbox%3A%2F%2Fworkspace%2Fproactivity%2Fpaint.webp",
+      msgs[0].imageUrl,
+    )
+    assertEquals("Here it is!", msgs[0].text)
+  }
+
+  @Test
+  fun `serializes PersistedVmMeta and MuseWorkspaceSnapshot round-trip and tracks VoiceCallUiState sheet toggle`() {
+    val vmMeta =
+      com.example.network.PersistedVmMeta(
+        vmId = "vm-abc-123",
+        gatewayUrl = "wss://gateway.muse.ai/noise",
+        locale = "en-US",
+        cachedAtMs = 1764900000000L,
+      )
+    val decodedMeta = json.decodeFromString<com.example.network.PersistedVmMeta>(json.encodeToString(vmMeta))
+    assertEquals(vmMeta, decodedMeta)
+
+    val snapshot =
+      com.example.network.workspace.MuseWorkspaceSnapshot(
+        activeSessionId = "main",
+        activeSessionTitle = "Main chat",
+        sessions =
+          listOf(
+            com.example.network.workspace.ChatSessionSummary(
+              sessionId = "main",
+              title = "Main chat",
+              isThread = false,
+              pinned = true,
+              archived = false,
+              updatedAtMs = 1764900000100L,
+              unreadCount = 0,
+              lastPreview = "Hello!",
+            )
+          ),
+        messages =
+          listOf(
+            com.example.network.workspace.ChatMessageItem(
+              id = "m-1",
+              seq = 42L,
+              isUser = false,
+              text = "Welcome back!",
+              timestampMs = 1764900000200L,
+              quickReplies = listOf(com.example.network.workspace.ChatWidgetOption("Continue")),
+            )
+          ),
+        lastHistorySeq = 42L,
+        overview =
+          com.example.network.workspace.MuseAccountOverview(
+            agentName = "Muse",
+            userDisplayName = "Fahim",
+            vmId = "vm-abc-123",
+            vmHealth = "HEALTHY",
+          ),
+        savedAtMs = 1764900000300L,
+      )
+    val encodedSnapshot = json.encodeToString(snapshot)
+    val decodedSnapshot = json.decodeFromString<com.example.network.workspace.MuseWorkspaceSnapshot>(encodedSnapshot)
+    assertEquals(snapshot, decodedSnapshot)
+
+    val voiceDefault = com.example.network.workspace.VoiceCallUiState()
+    assertFalse(voiceDefault.showWebCallSheet)
+    val voiceWithSheet = voiceDefault.copy(showWebCallSheet = true)
+    assertTrue(voiceWithSheet.showWebCallSheet)
+  }
 }
