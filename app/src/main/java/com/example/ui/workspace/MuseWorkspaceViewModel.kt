@@ -27,6 +27,8 @@ import com.example.network.workspace.SpaceItem
 import com.example.network.workspace.VmConnectionPhase
 import com.example.network.workspace.VoiceCallPhase
 import com.example.network.workspace.VoiceCallUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -108,26 +110,30 @@ class MuseWorkspaceViewModel(
 
   init {
     val savedAppearance = authRepository.getAppearanceMode()
-    val cachedSnap =
-      if (authRepository.hasActiveSessionCookie()) authRepository.getPersistedWorkspaceSnapshot()
-      else null
-    if (cachedSnap != null) {
-      _uiState.update {
-        it.copy(
-          appearanceMode = savedAppearance,
-          sessions = cachedSnap.sessions,
-          activeSessionId = cachedSnap.activeSessionId,
-          activeSessionTitle = cachedSnap.activeSessionTitle.ifBlank { "Main chat" },
-          messages = cachedSnap.messages,
-          lastHistorySeq = cachedSnap.lastHistorySeq,
-          overview = cachedSnap.overview,
-          vmStatusMessage =
-            cachedSnap.overview.vmId.takeIf { id -> id.isNotBlank() }?.let { id -> "Reconnecting VM $id…" }
-              ?: "Reconnecting Muse VM…",
-        )
+    _uiState.update { it.copy(appearanceMode = savedAppearance) }
+
+    viewModelScope.launch {
+      val cachedSnap =
+        if (authRepository.hasActiveSessionCookie()) {
+          withContext(Dispatchers.IO) { authRepository.getPersistedWorkspaceSnapshot() }
+        } else {
+          null
+        }
+      if (cachedSnap != null) {
+        _uiState.update {
+          it.copy(
+            sessions = cachedSnap.sessions,
+            activeSessionId = cachedSnap.activeSessionId,
+            activeSessionTitle = cachedSnap.activeSessionTitle.ifBlank { "Main chat" },
+            messages = cachedSnap.messages,
+            lastHistorySeq = cachedSnap.lastHistorySeq,
+            overview = cachedSnap.overview,
+            vmStatusMessage =
+              cachedSnap.overview.vmId.takeIf { id -> id.isNotBlank() }?.let { id -> "Reconnecting VM $id…" }
+                ?: "Reconnecting Muse VM…",
+          )
+        }
       }
-    } else {
-      _uiState.update { it.copy(appearanceMode = savedAppearance) }
     }
 
     viewModelScope.launch {
