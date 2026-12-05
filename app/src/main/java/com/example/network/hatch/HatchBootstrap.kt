@@ -46,6 +46,7 @@ class HatchBootstrapException(
   message: String,
   val isGeoGatedOrWaitlist: Boolean = false,
   val isVmStarting: Boolean = false,
+  val isSessionExpired: Boolean = false,
 ) : RuntimeException(message)
 
 /**
@@ -77,11 +78,29 @@ class HatchBootstrap(
     hasSentSetupProbe = false
   }
 
+  private fun failSessionExpired(message: String): Nothing {
+    authRepository.invalidateMuseSessionCookies()
+    clearCache()
+    throw HatchBootstrapException(message, isSessionExpired = true)
+  }
+
   suspend fun bootstrap(wakeFirst: Boolean = true, bypassCache: Boolean = false): HatchVmBootstrap =
     withContext(Dispatchers.IO) {
+      if (!authRepository.hasActiveSessionCookie()) {
+        failSessionExpired("Muse session expired or missing (hatch_sess). Please sign in again.")
+      }
+
       val cached = cachedVmMeta?.takeIf { !bypassCache && System.currentTimeMillis() - it.cachedAtMs < 5 * 60_000L }
       if (cached != null) {
-        val tokenResult = runCatching { fetchHatchToken(cached.gatewayUrl, cached.vmId, null) }.getOrNull()
+        val tokenResult =
+          try {
+            fetchHatchToken(cached.gatewayUrl, cached.vmId, null)
+          } catch (e: HatchBootstrapException) {
+            if (e.isSessionExpired) throw e
+            null
+          } catch (_: Throwable) {
+            null
+          }
         val quickAuthToken = tokenResult?.first
         if (!quickAuthToken.isNullOrBlank()) {
           val quickNotary = tokenResult.second ?: fetchNotaryToken(cached.vmId, null)
@@ -97,12 +116,13 @@ class HatchBootstrap(
       }
 
       // Parallelize auth/check and /api/session?vm_state=live so cold start is 2x faster
-      val (accessToken, sessionObj) =
+      val (authCheck, sessionObj) =
         coroutineScope {
-          val tokenDef = async { fetchAccessTokenOrThrowIfWaitlisted(runSaveAccount = authRepository.getViewerId().isNullOrBlank()) }
+          val tokenDef = async { fetchAuthCheck(runSaveAccount = authRepository.getViewerId().isNullOrBlank()) }
           val sessDef = async { getSessionJson() }
           tokenDef.await() to sessDef.await()
         }
+      val accessToken = authCheck.accessToken
 
       var vmId: String? = null
       var gatewayUrl: String? = null
@@ -115,7 +135,7 @@ class HatchBootstrap(
       if (sessionObj != null) {
         vmId = sessionObj.str("vm_id") ?: sessionObj.str("vmName")
         gatewayUrl = sessionObj.str("endpoint_url") ?: sessionObj.str("gateway_url") ?: sessionObj.str("gatewayUrl")
-        if (vmId.isNullOrBlank() || sessionStatus == "none" || sessionStatus == "unavailable") {
+        if ((vmId.isNullOrBlank() || sessionStatus == "none" || sessionStatus == "unavailable") && authCheck.admissionDeniedBody == null) {
           val leaseObj = leaseStandardVm(accessToken)
           if (leaseObj != null) {
             vmId = leaseObj.str("vmName") ?: leaseObj.str("vm_id")
@@ -128,7 +148,7 @@ class HatchBootstrap(
           }
           sessionUnavailableReason = issue ?: "unavailable"
         }
-      } else {
+      } else if (authCheck.admissionDeniedBody == null) {
         val leaseObj = leaseStandardVm(accessToken)
         if (leaseObj != null) {
           vmId = leaseObj.str("vmName") ?: leaseObj.str("vm_id")
@@ -137,9 +157,12 @@ class HatchBootstrap(
       }
 
       // Only scrape heavy home HTML if /api/session and lease-vm did not provide VM identity
-      if (vmId.isNullOrBlank() || gatewayUrl.isNullOrBlank()) {
+      if ((vmId.isNullOrBlank() || gatewayUrl.isNullOrBlank()) && authCheck.admissionDeniedBody == null) {
         val htmlBootstrap = scrapeHomeHtml()
         if (htmlBootstrap != null) {
+          if (htmlBootstrap.isLoggedOut) {
+            failSessionExpired("Muse session is logged out (/oidc/logged-out). Please sign in again.")
+          }
           if (htmlBootstrap.isGeoGated) {
             throw HatchBootstrapException(
               "Muse VM access is geo-gated or on waitlist for this IP region. Connect US/CA VPN and retry.",
@@ -158,14 +181,18 @@ class HatchBootstrap(
 
       val resolvedVmId = vmId?.takeIf { it.isNotBlank() }
         ?: deriveVmIdFromGateway(gatewayUrl)
-        ?: throw HatchBootstrapException(
-          if (sessionUnavailableReason != null) {
-            "Personal Muse VM is currently $sessionUnavailableReason. Tap Reconnect in a few seconds."
-          } else {
-            "Could not discover personal Muse VM ID from /api/session or muse.ai home. Verify active session or US/CA VPN."
-          },
-          isVmStarting = sessionUnavailableReason != null,
-        )
+        ?: if (authCheck.admissionDeniedBody != null) {
+          throw buildAdmissionDeniedException(authCheck.admissionDeniedCode ?: 403, authCheck.admissionDeniedBody)
+        } else {
+          throw HatchBootstrapException(
+            if (sessionUnavailableReason != null) {
+              "Personal Muse VM is currently $sessionUnavailableReason. Tap Reconnect in a few seconds."
+            } else {
+              "Could not discover personal Muse VM ID from /api/session or muse.ai home. Verify active session or US/CA VPN."
+            },
+            isVmStarting = sessionUnavailableReason != null,
+          )
+        }
 
       val resolvedGatewayUrl = gatewayUrl?.takeIf { it.isNotBlank() }
         ?: "wss://$resolvedVmId.metaaivm.com/"
@@ -187,7 +214,15 @@ class HatchBootstrap(
       }
 
       // Refresh fresh Hatch admission token via POST /api/hatch/token
-      val tokenPair = fetchHatchToken(resolvedGatewayUrl, resolvedVmId, accessToken)
+      val tokenPair =
+        try {
+          fetchHatchToken(resolvedGatewayUrl, resolvedVmId, accessToken)
+        } catch (e: HatchBootstrapException) {
+          if (!e.isSessionExpired && authCheck.admissionDeniedBody != null) {
+            throw buildAdmissionDeniedException(authCheck.admissionDeniedCode ?: 403, authCheck.admissionDeniedBody)
+          }
+          throw e
+        }
       val finalAuthToken = tokenPair.first ?: initialAuthToken
         ?: throw HatchBootstrapException("Hatch admission token missing from /api/hatch/token response.")
 
@@ -268,14 +303,51 @@ class HatchBootstrap(
     }
   }
 
-  private fun fetchAccessTokenOrThrowIfWaitlisted(runSaveAccount: Boolean = true): String? {
+  private data class AuthCheckResult(
+    val accessToken: String? = null,
+    val admissionDeniedCode: Int? = null,
+    val admissionDeniedBody: String? = null,
+  )
+
+  private fun buildAdmissionDeniedException(code: Int, rawBody: String): HatchBootstrapException {
+    val parsed = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
+    val reason = parsed?.str("reason") ?: ""
+    val detail = parsed?.str("detail") ?: parsed?.str("message")
+    val hint =
+      when {
+        reason.contains("geo", ignoreCase = true) || reason.contains("region", ignoreCase = true) || reason.contains("country", ignoreCase = true) ->
+          "আপনার বর্তমান IP/VPN লোকেশন Muse সাপোর্ট করছে না (reason=$reason)। ভালো কোনো US বা Canada (CA) VPN সার্ভার কানেক্ট করে Reconnect VM চাপুন।"
+        reason.contains("waitlist", ignoreCase = true) || reason.contains("activation", ignoreCase = true) || reason.contains("invite", ignoreCase = true) ->
+          "এই অ্যাকাউন্টটি এখনো অ্যাক্টিভেট হয়নি (reason=$reason)। নিচে 'Redeem Invite Code' বাটনে ট্যাপ করে একটি ইনভাইট কোড রিডিম করুন।"
+        else ->
+          "Muse admission blocked (HTTP $code${if (reason.isNotBlank()) ", reason=$reason" else ""}). US/CA VPN পরিবর্তন করুন অথবা Invite Code রিডিম করুন।"
+      }
+    val summary =
+      buildString {
+        append(hint)
+        if (!detail.isNullOrBlank()) {
+          append("\nDetail: ").append(detail)
+        }
+        append("\nServer: ").append(rawBody.take(260))
+      }
+    return HatchBootstrapException(summary, isGeoGatedOrWaitlist = true)
+  }
+
+  private fun fetchAuthCheck(runSaveAccount: Boolean = true): AuthCheckResult {
     if (runSaveAccount) {
-      runCatching {
+      try {
         val saveReq = Request.Builder()
           .url("$BASE_MUSE_URL/api/auth/save-account")
           .post(ByteArray(0).toRequestBody(null, 0, 0))
           .build()
-        client.newCall(saveReq).execute().close()
+        client.newCall(saveReq).execute().use { resp ->
+          if (resp.code == 401) {
+            failSessionExpired("Muse session expired on /api/auth/save-account (HTTP 401). Please sign in again.")
+          }
+        }
+      } catch (e: HatchBootstrapException) {
+        throw e
+      } catch (_: Throwable) {
       }
     }
 
@@ -284,13 +356,24 @@ class HatchBootstrap(
         .url("$BASE_MUSE_URL/api/auth/check")
         .post(ByteArray(0).toRequestBody(null, 0, 0))
         .build()
-    var admissionDenied = false
+    var deniedCode: Int? = null
+    var deniedBody: String? = null
+    var sessionExpiredCode: Int? = null
     val token =
       runCatching {
         client.newCall(req).execute().use { resp ->
           val raw = resp.body?.string().orEmpty()
+          val isSessionReason =
+            resp.code == 401 ||
+              (raw.contains("hatchAdmissionInvalidated", ignoreCase = true) && raw.contains("\"reason\":\"session\"", ignoreCase = true)) ||
+              raw.contains("Authentication required", ignoreCase = true)
+          if (isSessionReason) {
+            sessionExpiredCode = resp.code
+            return@use null
+          }
           if (resp.code == 403 && (raw.contains("hatchAdmissionInvalidated") || raw.contains("activation"))) {
-            admissionDenied = true
+            deniedCode = resp.code
+            deniedBody = raw.ifBlank { """{"status":403}""" }
             return@use null
           }
           if (!resp.isSuccessful) return@use null
@@ -303,13 +386,14 @@ class HatchBootstrap(
         }
       }.getOrNull()
 
-    if (admissionDenied) {
-      throw HatchBootstrapException(
-        "Muse admission requires activation or US/CA region (HTTP 403). Redeem an invite code or check VPN.",
-        isGeoGatedOrWaitlist = true,
-      )
+    if (sessionExpiredCode != null) {
+      failSessionExpired("Muse session expired or invalidated (HTTP $sessionExpiredCode). Please sign in again.")
     }
-    return token
+    return AuthCheckResult(
+      accessToken = token,
+      admissionDeniedCode = deniedCode,
+      admissionDeniedBody = deniedBody,
+    )
   }
 
   private fun getSessionJson(): JsonObject? {
@@ -319,13 +403,20 @@ class HatchBootstrap(
         .get()
         .header("Accept", "application/json")
         .build()
-    return runCatching {
+    return try {
       client.newCall(req).execute().use { resp ->
         val raw = resp.body?.string().orEmpty()
+        if (resp.code == 401) {
+          failSessionExpired("Muse session expired on /api/session (HTTP 401). Please sign in again.")
+        }
         if (!resp.isSuccessful || raw.isBlank()) return@use null
         json.parseToJsonElement(raw).jsonObject
       }
-    }.getOrNull()
+    } catch (e: HatchBootstrapException) {
+      throw e
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   private data class HtmlScrapeResult(
@@ -335,6 +426,7 @@ class HatchBootstrap(
     val notaryToken: String?,
     val locale: String?,
     val isGeoGated: Boolean,
+    val isLoggedOut: Boolean,
   )
 
   private fun scrapeHomeHtml(): HtmlScrapeResult? {
@@ -357,6 +449,10 @@ class HatchBootstrap(
             .replace("&quot;", "\"")
             .replace("\\\"", "\"")
             .replace("\\/", "/")
+        val isLoggedOut =
+          finalUrl.contains("/oidc/logged-out", ignoreCase = true) ||
+            normalized.contains("\"hatch.login\"") ||
+            !authRepository.hasActiveSessionCookie()
         val isGeoGated =
           finalUrl.contains("/access", ignoreCase = true) ||
             normalized.contains("\"isGeoGated\":true") ||
@@ -371,6 +467,7 @@ class HatchBootstrap(
           notaryToken = findJsonStringField(normalized, "notaryToken"),
           locale = findJsonStringField(normalized, "viewerLocale"),
           isGeoGated = isGeoGated,
+          isLoggedOut = isLoggedOut,
         )
       }
     } catch (_: IOException) {
@@ -387,13 +484,20 @@ class HatchBootstrap(
     if (!accessToken.isNullOrBlank()) {
       builder.header("Authorization", "Bearer $accessToken")
     }
-    return runCatching {
+    return try {
       client.newCall(builder.build()).execute().use { resp ->
         val raw = resp.body?.string().orEmpty()
+        if (resp.code == 401) {
+          failSessionExpired("Muse session expired on /api/hatch/lease-vm (HTTP 401). Please sign in again.")
+        }
         if (!resp.isSuccessful || raw.isBlank()) return@use null
         json.parseToJsonElement(raw).jsonObject
       }
-    }.getOrNull()
+    } catch (e: HatchBootstrapException) {
+      throw e
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   private fun fetchHatchToken(
@@ -413,6 +517,12 @@ class HatchBootstrap(
     }
     return client.newCall(builder.build()).execute().use { resp ->
       val raw = resp.body?.string().orEmpty()
+      if (resp.code == 401) {
+        failSessionExpired("Muse session expired on /api/hatch/token (HTTP 401). Please sign in again.")
+      }
+      if (resp.code == 403) {
+        throw buildAdmissionDeniedException(403, raw.ifBlank { """{"error":"Forbidden"}""" })
+      }
       if (!resp.isSuccessful) {
         throw HatchBootstrapException(
           "POST /api/hatch/token failed (${resp.code}): ${raw.take(220)}"

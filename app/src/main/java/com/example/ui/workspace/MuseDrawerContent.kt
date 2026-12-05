@@ -91,7 +91,7 @@ fun MuseDrawerContent(
       VmConnectionPhase.CONNECTED -> extended.httpSuccess
       VmConnectionPhase.CONNECTING, VmConnectionPhase.WAKING -> MaterialTheme.colorScheme.primary
       VmConnectionPhase.GEO_GATED -> extended.httpRedirect
-      VmConnectionPhase.DISCONNECTED, VmConnectionPhase.ERROR -> extended.httpError
+      VmConnectionPhase.DISCONNECTED, VmConnectionPhase.SESSION_EXPIRED, VmConnectionPhase.ERROR -> extended.httpError
     }
 
   val displayedSideChats =

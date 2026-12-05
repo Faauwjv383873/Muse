@@ -162,6 +162,19 @@ class MuseAuthRepository(context: Context) {
     editor.apply()
   }
 
+  fun hasActiveSessionCookie(): Boolean =
+    !cookieJar.getCookieValue("hatch_sess", "muse.ai").isNullOrBlank()
+
+  fun invalidateMuseSessionCookies() {
+    cookieJar.removeCookiesByName("hatch_sess", "muse.ai")
+    lastPostAuthReferer = "$BASE_MUSE_URL/"
+    prefs.edit()
+      .remove(KEY_FRL_ACCOUNT_ID)
+      .remove(KEY_VIEWER_ID)
+      .remove(KEY_SESSION_BINDING_ID)
+      .apply()
+  }
+
   fun clearSession() {
     cookieJar.clearAll()
     nativeCsrfToken = null

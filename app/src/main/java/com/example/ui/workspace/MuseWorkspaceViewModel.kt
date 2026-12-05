@@ -30,8 +30,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -92,6 +95,9 @@ class MuseWorkspaceViewModel(
   private val _uiState = MutableStateFlow(MuseWorkspaceUiState())
   val uiState: StateFlow<MuseWorkspaceUiState> = _uiState.asStateFlow()
 
+  private val _sessionExpiredEvents = MutableSharedFlow<String>(extraBufferCapacity = 2)
+  val sessionExpiredEvents: SharedFlow<String> = _sessionExpiredEvents.asSharedFlow()
+
   private var connectJob: Job? = null
   private var searchJob: Job? = null
   private var eventObserverJob: Job? = null
@@ -136,7 +142,40 @@ class MuseWorkspaceViewModel(
     }
   }
 
+  private fun handleSessionExpiredIfApplicable(error: Throwable): Boolean {
+    val isExpired =
+      (error is HatchBootstrapException && error.isSessionExpired) ||
+        !authRepository.hasActiveSessionCookie()
+    if (!isExpired) return false
+    val msg = error.message?.takeIf { it.isNotBlank() }
+      ?: "Muse session expired or invalidated (HTTP 401). Please sign in again."
+    repo.disconnect(clearBootstrapCache = true)
+    _uiState.update {
+      it.copy(
+        vmPhase = VmConnectionPhase.SESSION_EXPIRED,
+        vmStatusMessage = "Session expired — please sign in again",
+        workspaceError = msg,
+        isLoadingSessions = false,
+        isLoadingHistory = false,
+        isLoadingFeed = false,
+        isLoadingIdeas = false,
+        isLoadingGoals = false,
+        isLoadingSpaces = false,
+        isLoadingTasks = false,
+        isSendingMessage = false,
+      )
+    }
+    _sessionExpiredEvents.tryEmit(msg)
+    return true
+  }
+
   fun connectWorkspace(forceReconnect: Boolean = false) {
+    if (!authRepository.hasActiveSessionCookie()) {
+      handleSessionExpiredIfApplicable(
+        HatchBootstrapException("Muse session expired or missing (hatch_sess). Please sign in again.", isSessionExpired = true)
+      )
+      return
+    }
     if (connectJob?.isActive == true && !forceReconnect) return
     connectJob?.cancel()
     connectJob =
@@ -165,6 +204,7 @@ class MuseWorkspaceViewModel(
           launch { authRepository.postFalcoEvent("hatch_vm_connected", """{"vm_id":"$vmId"}""") }
           refreshInitialWorkspaceData()
         } catch (e: HatchBootstrapException) {
+          if (handleSessionExpiredIfApplicable(e)) return@launch
           _uiState.update {
             it.copy(
               vmPhase =
@@ -178,6 +218,7 @@ class MuseWorkspaceViewModel(
             )
           }
         } catch (e: Throwable) {
+          if (handleSessionExpiredIfApplicable(e)) return@launch
           _uiState.update {
             it.copy(
               vmPhase = VmConnectionPhase.ERROR,
@@ -417,11 +458,25 @@ class MuseWorkspaceViewModel(
 
   fun selectTab(tab: MuseNavTab) {
     _uiState.update { it.copy(activeTab = tab, workspaceError = null) }
+    val requiresVmSession =
+      tab == MuseNavTab.CHAT ||
+        tab == MuseNavTab.FEED ||
+        tab == MuseNavTab.IDEAS ||
+        tab == MuseNavTab.GOALS ||
+        tab == MuseNavTab.SPACES ||
+        tab == MuseNavTab.TASKS ||
+        tab == MuseNavTab.SETTINGS
+    if (requiresVmSession && (_uiState.value.vmPhase == VmConnectionPhase.SESSION_EXPIRED || !authRepository.hasActiveSessionCookie())) {
+      handleSessionExpiredIfApplicable(
+        HatchBootstrapException("Muse session expired (HTTP 401). Please sign in again.", isSessionExpired = true)
+      )
+      return
+    }
     when (tab) {
       MuseNavTab.CHAT -> {
         if (_uiState.value.vmPhase == VmConnectionPhase.DISCONNECTED) {
           connectWorkspace()
-        } else {
+        } else if (_uiState.value.vmPhase == VmConnectionPhase.CONNECTED) {
           refreshSessions()
           refreshCurrentHistory()
         }
@@ -621,10 +676,12 @@ class MuseWorkspaceViewModel(
           }
         }
       } catch (e: Throwable) {
-        _uiState.update {
-          it.copy(
-            workspaceError = "Message failed: ${e.message ?: e.toString()}",
-          )
+        if (!handleSessionExpiredIfApplicable(e)) {
+          _uiState.update {
+            it.copy(
+              workspaceError = "Message failed: ${e.message ?: e.toString()}",
+            )
+          }
         }
       } finally {
         _uiState.update {
@@ -673,11 +730,13 @@ class MuseWorkspaceViewModel(
       val list = repo.listSessions()
       _uiState.update { it.copy(sessions = list, isLoadingSessions = false) }
     } catch (e: Throwable) {
-      _uiState.update {
-        it.copy(
-          isLoadingSessions = false,
-          workspaceError = if (showError) (it.workspaceError ?: "Failed to load chats: ${e.message}") else it.workspaceError,
-        )
+      if (!handleSessionExpiredIfApplicable(e)) {
+        _uiState.update {
+          it.copy(
+            isLoadingSessions = false,
+            workspaceError = if (showError) (it.workspaceError ?: "Failed to load chats: ${e.message}") else it.workspaceError,
+          )
+        }
       }
     }
   }
@@ -694,11 +753,13 @@ class MuseWorkspaceViewModel(
         )
       }
     } catch (e: Throwable) {
-      _uiState.update {
-        it.copy(
-          isLoadingHistory = false,
-          workspaceError = "Failed loading chat history: ${e.message}",
-        )
+      if (!handleSessionExpiredIfApplicable(e)) {
+        _uiState.update {
+          it.copy(
+            isLoadingHistory = false,
+            workspaceError = "Failed loading chat history: ${e.message}",
+          )
+        }
       }
     }
   }
@@ -710,8 +771,10 @@ class MuseWorkspaceViewModel(
         val items = repo.fetchFeed()
         _uiState.update { it.copy(feedItems = items, isLoadingFeed = false) }
       } catch (e: Throwable) {
-        _uiState.update {
-          it.copy(isLoadingFeed = false, workspaceError = "Failed loading Feed: ${e.message}")
+        if (!handleSessionExpiredIfApplicable(e)) {
+          _uiState.update {
+            it.copy(isLoadingFeed = false, workspaceError = "Failed loading Feed: ${e.message}")
+          }
         }
       }
     }
@@ -755,8 +818,10 @@ class MuseWorkspaceViewModel(
         val items = repo.fetchIdeas()
         _uiState.update { it.copy(ideaItems = items, isLoadingIdeas = false) }
       } catch (e: Throwable) {
-        _uiState.update {
-          it.copy(isLoadingIdeas = false, workspaceError = "Failed loading Ideas: ${e.message}")
+        if (!handleSessionExpiredIfApplicable(e)) {
+          _uiState.update {
+            it.copy(isLoadingIdeas = false, workspaceError = "Failed loading Ideas: ${e.message}")
+          }
         }
       }
     }
@@ -788,8 +853,10 @@ class MuseWorkspaceViewModel(
         val items = repo.fetchGoals()
         _uiState.update { it.copy(goalItems = items, isLoadingGoals = false) }
       } catch (e: Throwable) {
-        _uiState.update {
-          it.copy(isLoadingGoals = false, workspaceError = "Failed loading Goals: ${e.message}")
+        if (!handleSessionExpiredIfApplicable(e)) {
+          _uiState.update {
+            it.copy(isLoadingGoals = false, workspaceError = "Failed loading Goals: ${e.message}")
+          }
         }
       }
     }
@@ -818,11 +885,13 @@ class MuseWorkspaceViewModel(
       val items = repo.fetchSpaces()
       _uiState.update { it.copy(spaceItems = items, isLoadingSpaces = false) }
     } catch (e: Throwable) {
-      _uiState.update {
-        it.copy(
-          isLoadingSpaces = false,
-          workspaceError = if (showError) (it.workspaceError ?: "Failed loading Spaces: ${e.message}") else it.workspaceError,
-        )
+      if (!handleSessionExpiredIfApplicable(e)) {
+        _uiState.update {
+          it.copy(
+            isLoadingSpaces = false,
+            workspaceError = if (showError) (it.workspaceError ?: "Failed loading Spaces: ${e.message}") else it.workspaceError,
+          )
+        }
       }
     }
   }
@@ -847,8 +916,10 @@ class MuseWorkspaceViewModel(
           }
         }
       } catch (e: Throwable) {
-        _uiState.update {
-          it.copy(isLoadingTasks = false, workspaceError = "Failed loading Tasks: ${e.message}")
+        if (!handleSessionExpiredIfApplicable(e)) {
+          _uiState.update {
+            it.copy(isLoadingTasks = false, workspaceError = "Failed loading Tasks: ${e.message}")
+          }
         }
       }
     }
@@ -963,7 +1034,11 @@ class MuseWorkspaceViewModel(
             snackMessage = if (result.success) "1 Billion Muse tokens successfully added!" else result.errorMessage,
           )
         }
-        loadOverviewInternal()
+        if (result.success) {
+          connectWorkspace(forceReconnect = true)
+        } else {
+          loadOverviewInternal()
+        }
       } catch (e: Throwable) {
         _uiState.update {
           it.copy(

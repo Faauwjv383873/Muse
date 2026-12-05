@@ -30,6 +30,7 @@ enum class VmConnectionPhase {
   WAKING,
   CONNECTED,
   GEO_GATED,
+  SESSION_EXPIRED,
   ERROR,
 }
 

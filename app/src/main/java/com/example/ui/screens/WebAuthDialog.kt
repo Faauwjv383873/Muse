@@ -266,10 +266,12 @@ fun WebAuthDialog(
           AndroidView(
             modifier = Modifier.fillMaxSize().testTag("muse_auth_webview"),
             factory = { ctx ->
-              syncCookiesToWebView(cookies)
+              val cm = CookieManager.getInstance()
+              cm.setAcceptCookie(true)
+              cm.setCookie("https://muse.ai", "hatch_sess=; Path=/; Max-Age=0; Secure")
+              cm.flush()
+              syncCookiesToWebView(cookies.filterNot { it.name == "hatch_sess" })
               WebView(ctx).apply {
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
                 cm.setAcceptThirdPartyCookies(this, true)
 
                 settings.apply {

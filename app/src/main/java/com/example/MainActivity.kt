@@ -153,6 +153,13 @@ fun MuseAuthApp(viewModel: AuthViewModel = viewModel()) {
   val errorCount = remember(inspectorEntries) { inspectorEntries.count { it.isError } }
   val isSignedInWorkspace = uiState.activeStage == AuthStage.DASHBOARD
 
+  LaunchedEffect(workspaceViewModel, viewModel) {
+    workspaceViewModel.sessionExpiredEvents.collect { reason ->
+      workspaceViewModel.resetAndDisconnect()
+      viewModel.onSessionExpired(reason)
+    }
+  }
+
   LaunchedEffect(Unit) {
     viewModel.navEvents.collect { event ->
       when (event) {

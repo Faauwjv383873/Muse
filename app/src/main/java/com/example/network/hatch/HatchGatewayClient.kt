@@ -289,6 +289,9 @@ class HatchGatewayClient(
           bootstrap = bootstrapService.bootstrap(wakeFirst = true, bypassCache = true)
           continue
         }
+        if (e.httpStatus == 401 || e.httpStatus == 403) {
+          break
+        }
         if (attempt < retryDelaysMs.size) {
           bootstrapService.wakeVm(
             bootstrap.vmId,
@@ -485,6 +488,10 @@ class HatchGatewayClient(
       try {
         session = ensureConnected(forceReconnect = attempt > 0 && activeSession?.isAlive != true)
         return executeUnaryBytes(session, verb, path, bodyJson, service, timeoutMs, emptyBody, expectBinary)
+      } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+      } catch (e: HatchBootstrapException) {
+        throw e
       } catch (e: HatchGatewayException) {
         // Retry if stream reset happened right as the underlying tunnel died
         if (attempt < 2 && session != null && !session.isAlive) {

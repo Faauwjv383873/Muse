@@ -557,22 +557,29 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
       when (val oidcOutcome = repository.bootstrapMetaSession(frlToken)) {
         is ApiCallOutcome.Success -> {
           val bootstrap = oidcOutcome.data
-          _uiState.update {
-            it.copy(
-              oidcFinalStatusCode = bootstrap.statusCode,
-              oidcFinalUrl = bootstrap.finalUrl,
-              isAccessWaitlist = bootstrap.isAccessWaitlist,
-              activeStage = AuthStage.DASHBOARD,
-              isLoading = false,
-              loadingLabel = null,
+          val hasSess = repository.hasActiveSessionCookie()
+          val isLoggedOutRedirect = bootstrap.finalUrl.contains("/oidc/logged-out", ignoreCase = true)
+          if (hasSess && !isLoggedOutRedirect) {
+            _uiState.update {
+              it.copy(
+                oidcFinalStatusCode = bootstrap.statusCode,
+                oidcFinalUrl = bootstrap.finalUrl,
+                isAccessWaitlist = bootstrap.isAccessWaitlist,
+                activeStage = AuthStage.DASHBOARD,
+                isLoading = false,
+                loadingLabel = null,
+              )
+            }
+            _navEvents.tryEmit(AuthNavEvent.ToDashboard)
+            runPostLoginPipeline()
+          } else {
+            onSessionExpired(
+              "Meta OIDC callback completed without an active muse.ai session cookie (hatch_sess missing; final URL: ${bootstrap.finalUrl})."
             )
           }
-          _navEvents.tryEmit(AuthNavEvent.ToDashboard)
-          runPostLoginPipeline()
         }
         is ApiCallOutcome.Failure -> {
-          val hasSess = !repository.cookieJar.getCookieValue("hatch_sess", "muse.ai").isNullOrBlank()
-          if (hasSess) {
+          if (repository.hasActiveSessionCookie()) {
             _uiState.update {
               it.copy(
                 activeStage = AuthStage.DASHBOARD,
@@ -593,7 +600,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
           }
         }
       }
-    } else {
+    } else if (repository.hasActiveSessionCookie()) {
       _uiState.update {
         it.copy(
           activeStage = AuthStage.DASHBOARD,
@@ -603,6 +610,8 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
       }
       _navEvents.tryEmit(AuthNavEvent.ToDashboard)
       runPostLoginPipeline()
+    } else {
+      onSessionExpired("No frl_access_token or active muse.ai session cookie (hatch_sess) found.")
     }
   }
 
@@ -628,11 +637,27 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         ).awaitAll()
 
       val authCheckResult = results.firstOrNull { it.label == "Auth Check" }
+      val rawAuthBody = authCheckResult?.rawBody.orEmpty()
+      val isSessionInvalidated =
+        authCheckResult?.statusCode == 401 ||
+          rawAuthBody.contains("\"reason\":\"session\"", ignoreCase = true) ||
+          rawAuthBody.contains("Authentication required", ignoreCase = true) ||
+          !repository.hasActiveSessionCookie()
+
+      if (isSessionInvalidated) {
+        _uiState.update { it.copy(postLoginResults = results) }
+        onSessionExpired(
+          "Muse session expired or rejected by server (HTTP ${authCheckResult?.statusCode ?: 401}).\n${rawAuthBody.take(300)}"
+        )
+        return@launch
+      }
+
       val isWaitlistedOrBlocked =
         authCheckResult != null &&
           (authCheckResult.statusCode == 403 ||
-            authCheckResult.rawBody?.contains("hatchAdmissionInvalidated", ignoreCase = true) == true ||
-            authCheckResult.rawBody?.contains("activation", ignoreCase = true) == true)
+            (rawAuthBody.contains("hatchAdmissionInvalidated", ignoreCase = true) &&
+              !rawAuthBody.contains("\"reason\":\"session\"", ignoreCase = true)) ||
+            rawAuthBody.contains("activation", ignoreCase = true))
 
       _uiState.update {
         it.copy(
@@ -642,6 +667,42 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         )
       }
     }
+  }
+
+  fun onSessionExpired(reason: String? = null) {
+    runCatching {
+      val cm = CookieManager.getInstance()
+      cm.setCookie("https://muse.ai", "hatch_sess=; Path=/; Max-Age=0; Secure")
+      cm.flush()
+    }
+    repository.invalidateMuseSessionCookies()
+    val detailText =
+      buildString {
+        if (!reason.isNullOrBlank()) {
+          appendLine(reason.trim())
+          appendLine()
+        }
+        append("সেশন মেয়াদোত্তীর্ণ বা বাতিল হয়েছে (HTTP 401)। অনুগ্রহ করে পুনরায় ইমেইল দিয়ে লগইন করুন অথবা Browser Sign-Up ব্যবহার করুন।")
+      }
+    _uiState.update {
+      it.copy(
+        activeStage = AuthStage.EMAIL,
+        hasRestoredSession = false,
+        isAccessWaitlist = false,
+        isLoading = false,
+        loadingLabel = null,
+        otpCode = "",
+        activeError =
+          MuseApiErrorDetail(
+            endpoint = "https://muse.ai/api/auth/check",
+            statusCode = 401,
+            statusMessage = "Session Expired — Please Sign In Again",
+            rawBody = detailText,
+          ),
+      )
+    }
+    _navEvents.tryEmit(AuthNavEvent.ToEmail)
+    initializeSession()
   }
 
   fun openWebAuthDialog() {
@@ -662,7 +723,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
       repository.cookieJar.importRawCookieHeader("auth.meta.com", raw)
     }
 
-    val hasSess = !repository.cookieJar.getCookieValue("hatch_sess", "muse.ai").isNullOrBlank()
+    val hasSess = repository.hasActiveSessionCookie()
     if (!hasSess) return
 
     _uiState.update {

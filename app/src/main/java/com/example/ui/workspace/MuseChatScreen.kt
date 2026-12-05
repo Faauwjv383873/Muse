@@ -121,6 +121,7 @@ fun MuseChatScreen(
   onSendMessage: (String?) -> Unit,
   onNewChatClick: () -> Unit,
   onReconnectVm: () -> Unit,
+  onSignInAgain: () -> Unit = {},
   onOpenInspector: () -> Unit,
   onDismissError: () -> Unit,
   onStartVoiceCall: () -> Unit,
@@ -231,6 +232,7 @@ fun MuseChatScreen(
       VmStatusBanner(
         uiState = uiState,
         onReconnect = onReconnectVm,
+        onSignInAgain = onSignInAgain,
         onOpenRedeemDialog = onOpenRedeemDialog,
         onOpenInspector = onOpenInspector,
         onDismissError = onDismissError,
@@ -757,13 +759,14 @@ private fun StreamingAssistantRow(
 private fun VmStatusBanner(
   uiState: MuseWorkspaceUiState,
   onReconnect: () -> Unit,
+  onSignInAgain: () -> Unit = {},
   onOpenRedeemDialog: () -> Unit,
   onOpenInspector: () -> Unit,
   onDismissError: () -> Unit,
 ) {
   val context = LocalContext.current
   val extended = LocalMuseExtendedColors.current
-  val isError = uiState.vmPhase == VmConnectionPhase.ERROR || !uiState.workspaceError.isNullOrBlank()
+  val isError = uiState.vmPhase == VmConnectionPhase.ERROR || uiState.vmPhase == VmConnectionPhase.SESSION_EXPIRED || !uiState.workspaceError.isNullOrBlank()
   val accent =
     when (uiState.vmPhase) {
       VmConnectionPhase.GEO_GATED -> extended.httpRedirect
@@ -815,7 +818,15 @@ private fun VmStatusBanner(
             Text("Redeem Invite Code", style = MaterialTheme.typography.labelMedium, maxLines = 1)
           }
         }
-        if (uiState.vmPhase != VmConnectionPhase.CONNECTING && uiState.vmPhase != VmConnectionPhase.WAKING) {
+        if (uiState.vmPhase == VmConnectionPhase.SESSION_EXPIRED) {
+          Button(
+            onClick = onSignInAgain,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.testTag("banner_sign_in_again_button"),
+          ) {
+            Text("Sign In Again", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+          }
+        } else if (uiState.vmPhase != VmConnectionPhase.CONNECTING && uiState.vmPhase != VmConnectionPhase.WAKING) {
           Button(
             onClick = onReconnect,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

@@ -592,7 +592,6 @@ fun CodeBlock(
         modifier =
           Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
             .padding(10.dp)
       ) {
         SelectionContainer {

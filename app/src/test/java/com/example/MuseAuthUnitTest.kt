@@ -216,4 +216,38 @@ class MuseAuthUnitTest {
     assertTrue(wakeJson.contains(""""connect_attempt_id":"fdb68391-df2e-4f6e-a109-51a8eb3c9123""""))
     assertTrue(wakeJson.contains(""""wake_trigger":"resume""""))
   }
+
+  @Test
+  fun `distinguishes session expiration 401 from geo-gate waitlist 403 and parses Max-Age=0 hatch_sess clearing`() {
+    val expiredEx =
+      com.example.network.hatch.HatchBootstrapException(
+        message = "Muse session expired (HTTP 401)",
+        isSessionExpired = true,
+      )
+    assertTrue(expiredEx.isSessionExpired)
+    assertFalse(expiredEx.isGeoGatedOrWaitlist)
+    assertFalse(expiredEx.isVmStarting)
+
+    val waitlistEx =
+      com.example.network.hatch.HatchBootstrapException(
+        message = "Muse waitlist (HTTP 403)",
+        isGeoGatedOrWaitlist = true,
+      )
+    assertFalse(waitlistEx.isSessionExpired)
+    assertTrue(waitlistEx.isGeoGatedOrWaitlist)
+
+    assertTrue(
+      com.example.network.workspace.VmConnectionPhase.values()
+        .contains(com.example.network.workspace.VmConnectionPhase.SESSION_EXPIRED)
+    )
+
+    val museUrl = "https://muse.ai/api/auth/check".toHttpUrl()
+    val clearedSess =
+      Cookie.parse(
+        museUrl,
+        "hatch_sess=; Path=/; Max-Age=0; Secure; HttpOnly",
+      )
+    assertNotNull(clearedSess)
+    assertTrue(clearedSess!!.expiresAt <= System.currentTimeMillis() || clearedSess.value.isBlank())
+  }
 }

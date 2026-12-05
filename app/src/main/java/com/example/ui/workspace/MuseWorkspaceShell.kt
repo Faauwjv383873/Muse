@@ -250,7 +250,7 @@ fun MuseWorkspaceShell(
       VmConnectionPhase.CONNECTED -> extended.httpSuccess
       VmConnectionPhase.CONNECTING, VmConnectionPhase.WAKING -> MaterialTheme.colorScheme.primary
       VmConnectionPhase.GEO_GATED -> extended.httpRedirect
-      VmConnectionPhase.DISCONNECTED, VmConnectionPhase.ERROR -> extended.httpError
+      VmConnectionPhase.DISCONNECTED, VmConnectionPhase.SESSION_EXPIRED, VmConnectionPhase.ERROR -> extended.httpError
     }
 
   ModalNavigationDrawer(
@@ -629,6 +629,10 @@ fun MuseWorkspaceShell(
                 showNewChatDialog = true
               },
               onReconnectVm = { workspaceViewModel.connectWorkspace(forceReconnect = true) },
+              onSignInAgain = {
+                workspaceViewModel.resetAndDisconnect()
+                onSignOut()
+              },
               onOpenInspector = onOpenInspector,
               onDismissError = workspaceViewModel::clearWorkspaceError,
               onStartVoiceCall = startOrToggleVoiceCall,

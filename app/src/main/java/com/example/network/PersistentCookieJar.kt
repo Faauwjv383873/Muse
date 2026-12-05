@@ -87,13 +87,30 @@ class PersistentCookieJar(context: Context) : CookieJar {
             persistent = cookie.persistent,
             updatedAt = now,
           )
-        if (cookie.expiresAt <= now || cookie.value == "deleted") {
+        if (cookie.expiresAt <= now || cookie.value.isBlank() || cookie.value == "deleted") {
           cookieMap.remove(stored.key)
         } else {
           cookieMap[stored.key] = stored
         }
       }
       persistAndEmitLocked()
+    }
+  }
+
+  fun removeCookiesByName(name: String, domainFilter: String? = null) {
+    synchronized(lock) {
+      val iterator = cookieMap.entries.iterator()
+      var changed = false
+      while (iterator.hasNext()) {
+        val stored = iterator.next().value
+        if (stored.name == name && (domainFilter == null || stored.domain.contains(domainFilter, ignoreCase = true))) {
+          iterator.remove()
+          changed = true
+        }
+      }
+      if (changed) {
+        persistAndEmitLocked()
+      }
     }
   }
 
